@@ -15,6 +15,8 @@ import org.apache.hc.client5.http.impl.auth.BasicCredentialsProvider;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.nio.AsyncClientConnectionManager;
 import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
+import org.apache.hc.client5.http.ssl.HostnameVerificationPolicy;
+import org.apache.hc.client5.http.ssl.HttpsSupport;
 import org.apache.hc.client5.http.ssl.NoopHostnameVerifier;
 import org.apache.hc.client5.http.ssl.TrustAllStrategy;
 import org.apache.hc.core5.concurrent.DefaultThreadFactory;
@@ -177,10 +179,13 @@ public final class OpensearchUtils {
     private static AsyncClientConnectionManager getClientConnectionManager(boolean trustAll, int connections, Timeout timeout)
             throws GeneralSecurityException {
         TlsStrategy tlsStrategy = trustAll
+                // HttpClient alone verifies the host name, and accepts any, where the JDK would refuse another one
                 ? new DefaultClientTlsStrategy(SSLContexts.custom()
                         .loadTrustMaterial(null, TrustAllStrategy.INSTANCE)
-                        .build(), NoopHostnameVerifier.INSTANCE)
-                : new DefaultClientTlsStrategy(SSLContext.getDefault());
+                        .build(), HostnameVerificationPolicy.CLIENT, NoopHostnameVerifier.INSTANCE)
+                // Given a verifier, HttpClient verifies the host name itself, rather than leave it to the JDK alone, which
+                // its versions 5.6 to 5.6.3 do not ask to (CVE-2026-71290)
+                : new DefaultClientTlsStrategy(SSLContext.getDefault(), HttpsSupport.getDefaultHostnameVerifier());
         return PoolingAsyncClientConnectionManagerBuilder.create()
                 .setTlsStrategy(tlsStrategy)
                 .setDefaultConnectionConfig(ConnectionConfig.custom()

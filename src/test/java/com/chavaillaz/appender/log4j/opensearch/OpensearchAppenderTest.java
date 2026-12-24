@@ -130,7 +130,7 @@ class OpensearchAppenderTest {
     @DisplayName("Presents the certificate of the JVM to a cluster asking for one")
     void testCertificateOfTheJvm(@TempDir Path directory) throws Exception {
         // Given: a JVM with a certificate, the only one the node accepts
-        SSLContext sslContext = FakeNode.createSslContext(directory);
+        SSLContext sslContext = FakeNode.createSslContext(directory, "localhost");
         SSLContext initial = SSLContext.getDefault();
         SSLContext.setDefault(sslContext);
         CountDownLatch received = new CountDownLatch(1);
@@ -138,7 +138,7 @@ class OpensearchAppenderTest {
             received.countDown();
             response.setEntity(FakeNode.SUCCESS);
         };
-        try (FakeNode node = new FakeNode(handler, sslContext)) {
+        try (FakeNode node = new FakeNode(handler, sslContext, true)) {
             OpensearchAppender.Builder builder = OpensearchAppender.builder();
             builder.setName("my-appender");
             builder.setUrl(node.url());
