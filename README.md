@@ -98,7 +98,7 @@ In the Log4j configuration file, add a new appender `OpensearchAppender` using p
 | MaxQueuedEvents            | `10000`                     | The maximum number of events waiting to be converted, the oldest one being discarded past it.                                             |
 | RetryBackoff               | `1000`                      | The base delay (ms) before retrying a failed transmission, doubling with each consecutive failure, `0` retrying at once.                  |
 | MaxRetryBackoff            | `30000`                     | The maximum delay (ms) between two retries.                                                                                               |
-| TransmissionTimeout        | `60000`                     | The maximum time (ms) a bulk request waits for its answer before it counts as failed and is retried, `0` waiting indefinitely.            |
+| TransmissionTimeout        | `60000`                     | The maximum time (ms) a bulk request takes before it counts as failed and is retried, `0` only failing one unanswered for a minute.       |
 | CloseTimeout               | `5000`                      | The maximum time (ms) a stop waits for the documents still pending, while the `shutdownTimeout` of the Log4j configuration is `0`.        |
 
 Note that `Url` is the only mandatory configuration, except if you need to override the default value of other ones.
@@ -120,6 +120,12 @@ appender built on the common library takes, the latter tuning the delivery of th
 default), so that the documents piling up during an outage are sent back in several requests rather than
 in a single one OpenSearch refuses for its size: raise it along with that setting, or lower it for a
 cluster accepting less.
+
+A bulk request left without an answer for 80% of `TransmissionTimeout`, 48 seconds by default, or for a minute
+when it is `0`, fails and has its connection closed. A node or a proxy that hangs while keeping its connections
+open would otherwise end up with all those of the client, and nothing be sent any more once it answers again.
+The next attempt opens a new connection, for which it has 10 seconds, and as much for its TLS handshake: keep
+`TransmissionTimeout` long enough for that and for the answer.
 
 ## XML file example
 
