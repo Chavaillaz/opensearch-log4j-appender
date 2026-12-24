@@ -17,6 +17,7 @@ import org.apache.hc.client5.http.nio.AsyncClientConnectionManager;
 import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
 import org.apache.hc.client5.http.ssl.NoopHostnameVerifier;
 import org.apache.hc.client5.http.ssl.TrustAllStrategy;
+import org.apache.hc.core5.concurrent.DefaultThreadFactory;
 import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.HttpHost;
 import org.apache.hc.core5.http.message.BasicHeader;
@@ -41,6 +42,12 @@ public final class OpensearchUtils {
      * send a document being over, and the document discarded, before it is back.
      */
     private static final Timeout CONNECT_TIMEOUT = Timeout.ofSeconds(10);
+
+    /**
+     * The start of the name of the threads of a client, by which the appender knows what its own one logs. Those
+     * of the appender for Elasticsearch start alike, for neither to send what the client of the other logs.
+     */
+    static final String THREAD_PREFIX = "log-delivery-client-";
 
     private OpensearchUtils() {
         // Static methods only
@@ -128,6 +135,7 @@ public final class OpensearchUtils {
                 .setHttpClientConfigCallback(httpClient -> {
                     RequestCancellation.addTo(httpClient);
                     return httpClient
+                            .setThreadFactory(new DefaultThreadFactory(THREAD_PREFIX + "opensearch", true))
                             .setDefaultCredentialsProvider(credentials)
                             .setConnectionManager(connectionManager);
                 })
