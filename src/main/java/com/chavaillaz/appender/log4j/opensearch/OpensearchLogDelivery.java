@@ -1,6 +1,7 @@
 package com.chavaillaz.appender.log4j.opensearch;
 
 import static com.chavaillaz.appender.log4j.opensearch.OpensearchUtils.createClient;
+import static com.chavaillaz.appender.log4j.opensearch.RequestCancellation.cancellable;
 import static java.time.OffsetDateTime.now;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 
@@ -59,7 +60,8 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
      *
      * @param configuration The configuration to use
      * @param client        The asynchronous OpenSearch client to use, whose transport is closed along with this
-     *                      delivery
+     *                      delivery, and whose requests should fail by themselves when never answered, for their
+     *                      connections to serve again
      */
     public OpensearchLogDelivery(OpensearchConfiguration configuration, OpenSearchAsyncClient client) {
         super(configuration);
@@ -80,7 +82,12 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
             }
 
             // Completed by a thread of the client once answered, the library handling the result on its own
-            return client.bulk(builder.build()).thenApply(response -> toResult(documents, response));
+            CompletableFuture<BulkResponse> request = cancellable(() -> client.bulk(builder.build()));
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = request
+                    .thenApply(response -> toResult(documents, response));
+            // Cancelled by the library giving up on the transmission, which does not reach the request by itself
+            result.whenComplete((outcome, failure) -> request.cancel(true));
+            return result;
         } catch (Exception e) {
             // Logged with its cause and retried by the library
             return completedFuture(TransmissionResult.failure(e));

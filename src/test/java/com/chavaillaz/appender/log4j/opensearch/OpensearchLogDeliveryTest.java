@@ -4,20 +4,47 @@ import static com.chavaillaz.appender.log4j.opensearch.OpensearchLogDelivery.toR
 import static java.time.OffsetDateTime.now;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
 import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.format.DateTimeFormatter;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Phaser;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
+import java.util.stream.Stream;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedTrustManager;
 
+import org.apache.hc.core5.http.ContentType;
+import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.core5.http.io.HttpRequestHandler;
+import org.apache.hc.core5.http.io.entity.EntityTemplate;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.opensearch.client.opensearch._types.OpenSearchException;
 import org.opensearch.client.opensearch.core.BulkResponse;
 import org.opensearch.client.opensearch.core.bulk.BulkResponseItem;
 import org.opensearch.client.opensearch.core.bulk.OperationType;
 
+import com.chavaillaz.appender.DeliveryOptions;
 import com.chavaillaz.appender.DocumentSizeEstimator;
 import com.chavaillaz.appender.TransmissionResult;
 
@@ -155,6 +182,161 @@ class OpensearchLogDeliveryTest {
         delivery.close(Duration.ZERO);
     }
 
+    @ParameterizedTest(name = "over HTTP/2: {0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("Ends a request the node never answers, closing its connection")
+    void testRequestNeverAnsweredEnds(boolean http2, @TempDir Path directory) throws Exception {
+        // Given: a node accepting requests without ever answering
+        DeliveryOptions options = DeliveryOptions.builder()
+                .transmissionTimeout(Duration.ofMillis(100))
+                .build();
+        String scheme = http2 ? "https" : "http";
+        try (ServerSocket node = http2 ? listenToHttp2(FakeNode.createSslContext(directory, "localhost")) : new ServerSocket(0);
+             OpensearchLogDelivery delivery = createDelivery(scheme + "://localhost:" + node.getLocalPort(), options)) {
+
+            // When
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(List.of(FIRST));
+
+            // Then
+            try (Socket connection = node.accept()) {
+                awaitClose(connection);
+            }
+            assertThat(result).failsWithin(Duration.ofSeconds(10));
+        }
+    }
+
+    @ParameterizedTest(name = "answering with {0}")
+    @ValueSource(ints = {200, 503})
+    @DisplayName("Ends the request of a transmission given up on, even once its answer has begun")
+    void testRequestGivenUpOnEnds(int status) throws Exception {
+        // Given: a node completing its first answer, then one without end over the same connection
+        CountDownLatch begun = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        HttpEntity endless = new EntityTemplate(ContentType.APPLICATION_JSON, output -> {
+            begun.countDown();
+            try {
+                while (true) {
+                    output.write(' ');
+                    output.flush();
+                    LockSupport.parkNanos(1_000_000);
+                }
+            } finally {
+                closed.countDown();
+            }
+        });
+        Iterator<HttpRequestHandler> answers = List.<HttpRequestHandler>of(
+                (request, response, context) -> response.setEntity(FakeNode.SUCCESS),
+                (request, response, context) -> {
+                    response.setCode(status);
+                    response.setEntity(endless);
+                }).iterator();
+        try (FakeNode node = new FakeNode((request, response, context) -> answers.next().handle(request, response, context));
+             OpensearchLogDelivery delivery = createDelivery(node.url(), DeliveryOptions.defaults())) {
+            assertThat(delivery.sendBulk(List.of(FIRST))).succeedsWithin(Duration.ofSeconds(10));
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(List.of(SECOND));
+            assertThat(begun.await(10, TimeUnit.SECONDS)).isTrue();
+
+            // When: given up on, as the library does
+            result.cancel(true);
+
+            // Then: the node can no longer write its answer
+            assertThat(closed.await(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    @DisplayName("Closes the connection of a transmission given up on while it opened")
+    void testConnectionGivenUpOnEnds(@TempDir Path directory) throws Exception {
+        // Given: a node accepting a connection, without beginning the TLS handshake
+        try (ServerSocket node = FakeNode.createSslContext(directory, "localhost").getServerSocketFactory().createServerSocket(0);
+             OpensearchLogDelivery delivery = createDelivery("https://localhost:" + node.getLocalPort(), DeliveryOptions.defaults())) {
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(List.of(FIRST));
+            try (Socket connection = node.accept()) {
+
+                // When
+                result.cancel(true);
+
+                // Then: reading it completes the handshake first
+                awaitClose(connection);
+            }
+        }
+    }
+
+    @ParameterizedTest(name = "for {0}, trusting any: {1}")
+    @CsvSource({
+            "localhost, false, true",
+            "other.example, false, false",
+            "other.example, true, true"
+    })
+    @DisplayName("Refuses a certificate naming another host, unless told to trust any")
+    void testHostNameIsVerifiedUnlessTrusted(String host, boolean trusted, boolean accepted, @TempDir Path directory)
+            throws Exception {
+        // Given: a node on this machine whose certificate names that host, and a JVM accepting any, leaving it to the client
+        HttpRequestHandler handler = (request, response, context) -> response.setEntity(FakeNode.SUCCESS);
+        SSLContext initial = SSLContext.getDefault();
+        SSLContext.setDefault(createPermissiveContext());
+        try (FakeNode node = new FakeNode(handler, FakeNode.createSslContext(directory, host), false);
+             OpensearchLogDelivery delivery = new OpensearchLogDelivery(OpensearchConfiguration.builder()
+                     .url(node.url())
+                     .urlTrusted(trusted)
+                     .build())) {
+
+            // When
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(List.of(FIRST));
+
+            // Then
+            assertThat(result.handle((outcome, failure) -> failure == null))
+                    .succeedsWithin(Duration.ofSeconds(10))
+                    .isEqualTo(accepted);
+        } finally {
+            SSLContext.setDefault(initial);
+        }
+    }
+
+    @Test
+    @DisplayName("Sends as many requests at once as the delivery options allow")
+    void testRequestsSentAtOnce() throws Exception {
+        // Given: a node answering once it received all of them, more than the client opens connections by default
+        int transmissions = 12;
+        Phaser received = new Phaser(transmissions);
+        HttpRequestHandler handler = (request, response, context) -> {
+            received.arriveAndAwaitAdvance();
+            response.setEntity(FakeNode.SUCCESS);
+        };
+        DeliveryOptions options = DeliveryOptions.builder()
+                .maxConcurrentTransmissions(transmissions)
+                .build();
+        try (FakeNode node = new FakeNode(handler);
+             OpensearchLogDelivery delivery = createDelivery(node.url(), options)) {
+
+            // When
+            CompletableFuture<?>[] results = Stream.generate(() -> delivery.sendBulk(List.of(FIRST)))
+                    .limit(transmissions)
+                    .toArray(CompletableFuture[]::new);
+
+            // Then
+            assertThat(CompletableFuture.allOf(results)).succeedsWithin(Duration.ofSeconds(10));
+        }
+    }
+
+    @Test
+    @DisplayName("Ends a connection the node never completes")
+    void testConnectionNeverCompletedEnds() throws Exception {
+        // Given: a node accepting connections without ever answering the TLS handshake
+        try (ServerSocket node = new ServerSocket(0);
+             OpensearchLogDelivery delivery = createDelivery("https://localhost:" + node.getLocalPort(), DeliveryOptions.defaults())) {
+
+            // When
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(List.of(FIRST));
+
+            // Then
+            try (Socket connection = node.accept()) {
+                awaitClose(connection);
+            }
+            assertThat(result).failsWithin(Duration.ofSeconds(10));
+        }
+    }
+
     @Test
     @DisplayName("Names the index after the date of the event, whenever it is sent")
     void testIndexIsNamedAfterTheDateOfTheEvent() throws Exception {
@@ -184,6 +366,97 @@ class OpensearchLogDeliveryTest {
         assertThat(withoutDate).isEqualTo(today);
         assertThat(withOtherDate).isEqualTo(today);
         delivery.close();
+    }
+
+    private static OpensearchLogDelivery createDelivery(String url, DeliveryOptions options) {
+        return new OpensearchLogDelivery(OpensearchConfiguration.builder()
+                .url(url)
+                .urlTrusted(true)
+                .deliveryOptions(options)
+                .build());
+    }
+
+    /**
+     * Creates an SSL context accepting any certificate, whatever the host it names, the JDK leaving both to a
+     * trust manager of this type. Only HttpClient can then refuse one, as with its versions not asking the JDK to.
+     *
+     * @return The SSL context
+     * @throws GeneralSecurityException If the JDK cannot create it
+     */
+    private static SSLContext createPermissiveContext() throws GeneralSecurityException {
+        TrustManager trustManager = new X509ExtendedTrustManager() {
+
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                // Accepted
+            }
+
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) {
+                // Accepted
+            }
+
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {
+                // Accepted
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                // Accepted
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) {
+                // Accepted
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {
+                // Accepted
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+
+        };
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(null, new TrustManager[]{trustManager}, null);
+        return sslContext;
+    }
+
+    /**
+     * Listens to HTTP/2 connections, over TLS.
+     *
+     * @param sslContext The SSL context with the certificate to present
+     * @return The server socket, on a free port
+     * @throws IOException If it cannot listen
+     */
+    private static ServerSocket listenToHttp2(SSLContext sslContext) throws IOException {
+        SSLServerSocket server = (SSLServerSocket) sslContext.getServerSocketFactory().createServerSocket(0);
+        SSLParameters parameters = server.getSSLParameters();
+        parameters.setApplicationProtocols(new String[]{"h2"});
+        server.setSSLParameters(parameters);
+        return server;
+    }
+
+    /**
+     * Reads a connection until the client closes it, whatever the way it does.
+     *
+     * @param connection The connection to read
+     * @throws IOException If the client leaves it open for 30 seconds
+     */
+    private static void awaitClose(Socket connection) throws IOException {
+        connection.setSoTimeout(30_000);
+        try {
+            connection.getInputStream().readAllBytes();
+        } catch (SocketTimeoutException e) {
+            throw e;
+        } catch (IOException e) {
+            // Closed by a reset, or before the end of the TLS handshake
+        }
     }
 
     private static OpensearchConfiguration dailyIndexConfiguration() {

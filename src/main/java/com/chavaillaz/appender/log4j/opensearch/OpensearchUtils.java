@@ -1,30 +1,55 @@
 package com.chavaillaz.appender.log4j.opensearch;
 
+import static org.opensearch.client.transport.httpclient5.ApacheHttpClient5TransportBuilder.DEFAULT_MAX_CONN_PER_ROUTE;
+
 import java.net.URISyntaxException;
 import java.security.GeneralSecurityException;
+import java.time.Duration;
+import javax.net.ssl.SSLContext;
 
 import org.apache.hc.client5.http.auth.AuthScope;
+import org.apache.hc.client5.http.auth.CredentialsProvider;
 import org.apache.hc.client5.http.auth.UsernamePasswordCredentials;
+import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.impl.auth.BasicCredentialsProvider;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.nio.AsyncClientConnectionManager;
 import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
+import org.apache.hc.client5.http.ssl.HostnameVerificationPolicy;
+import org.apache.hc.client5.http.ssl.HttpsSupport;
 import org.apache.hc.client5.http.ssl.NoopHostnameVerifier;
 import org.apache.hc.client5.http.ssl.TrustAllStrategy;
+import org.apache.hc.core5.concurrent.DefaultThreadFactory;
 import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.HttpHost;
 import org.apache.hc.core5.http.message.BasicHeader;
 import org.apache.hc.core5.http.nio.ssl.TlsStrategy;
 import org.apache.hc.core5.ssl.SSLContexts;
+import org.apache.hc.core5.util.Timeout;
 import org.jspecify.annotations.Nullable;
 import org.opensearch.client.json.jackson3.JacksonJsonpMapper;
 import org.opensearch.client.opensearch.OpenSearchAsyncClient;
 import org.opensearch.client.transport.httpclient5.ApacheHttpClient5TransportBuilder;
 
+import com.chavaillaz.appender.DeliveryOptions;
+
 /**
  * OpenSearch specific utility methods.
  */
 public final class OpensearchUtils {
+
+    /**
+     * The time a connection has to open, and as much for its TLS handshake. The OpenSearch client gives them a
+     * second each: too short for a slow handshake, and for a machine out of reach for a minute, the attempts to
+     * send a document being over, and the document discarded, before it is back.
+     */
+    private static final Timeout CONNECT_TIMEOUT = Timeout.ofSeconds(10);
+
+    /**
+     * The start of the name of the threads of a client, by which the appender knows what its own one logs. Those
+     * of the appender for Elasticsearch start alike, for neither to send what the client of the other logs.
+     */
+    static final String THREAD_PREFIX = "log-delivery-client-";
 
     private OpensearchUtils() {
         // Static methods only
@@ -32,20 +57,26 @@ public final class OpensearchUtils {
 
     /**
      * Creates a new asynchronous OpenSearch client, authenticating with the API key, or the user when there is
-     * none, or not at all for a cluster without security.
+     * none, or not at all for a cluster without security. It sends as many requests at once as the delivery
+     * options allow transmissions, each failing without an answer a little before the library gives up on it.
      *
      * @param configuration The configuration to use
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(OpensearchConfiguration configuration) {
+        String url = configuration.getUrl();
+        boolean trusted = configuration.isUrlTrusted();
+        DeliveryOptions options = configuration.getDeliveryOptions();
+        int connections = Math.max(options.maxConcurrentTransmissions(), DEFAULT_MAX_CONN_PER_ROUTE);
+        Timeout timeout = answerTimeout(options);
         String apiKey = configuration.getApiKey();
         String user = configuration.getUser();
         if (apiKey != null && !apiKey.isBlank()) {
-            return createClient(configuration.getUrl(), configuration.isUrlTrusted(), apiKey);
+            return createClient(url, trusted, connections, timeout, null, apiKeyAuthorization(apiKey));
         } else if (user != null) {
-            return createClient(configuration.getUrl(), configuration.isUrlTrusted(), user, configuration.getPassword());
+            return createClient(url, trusted, connections, timeout, userCredentials(user, configuration.getPassword()));
         } else {
-            return createClient(configuration.getUrl(), configuration.isUrlTrusted());
+            return createClient(url, trusted, connections, timeout, null);
         }
     }
 
@@ -57,13 +88,7 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(String url, boolean trusted) {
-        AsyncClientConnectionManager connectionManager = createConnectionManager(trusted);
-        return new OpenSearchAsyncClient(ApacheHttpClient5TransportBuilder
-                .builder(toHost(url))
-                .setMapper(getJsonMapper())
-                .setHttpClientConfigCallback(httpClientBuilder -> httpClientBuilder
-                        .setConnectionManager(connectionManager))
-                .build());
+        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, null);
     }
 
     /**
@@ -76,20 +101,7 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(String url, boolean trusted, String username, @Nullable String password) {
-        AsyncClientConnectionManager connectionManager = createConnectionManager(trusted);
-        BasicCredentialsProvider credentialsProvider = new BasicCredentialsProvider();
-        credentialsProvider.setCredentials(
-                new AuthScope(null, -1),
-                new UsernamePasswordCredentials(username, password != null ? password.toCharArray() : new char[0])
-        );
-
-        return new OpenSearchAsyncClient(ApacheHttpClient5TransportBuilder
-                .builder(toHost(url))
-                .setMapper(getJsonMapper())
-                .setHttpClientConfigCallback(httpClientBuilder -> httpClientBuilder
-                        .setDefaultCredentialsProvider(credentialsProvider)
-                        .setConnectionManager(connectionManager))
-                .build());
+        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, userCredentials(username, password));
     }
 
     /**
@@ -101,15 +113,35 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(String url, boolean trusted, String apiKey) {
-        AsyncClientConnectionManager connectionManager = createConnectionManager(trusted);
-        Header headerApiKey = new BasicHeader("Authorization", "ApiKey " + apiKey);
+        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, null, apiKeyAuthorization(apiKey));
+    }
 
+    /**
+     * Creates a new asynchronous OpenSearch client, whose requests give their connection back when they are
+     * cancelled.
+     *
+     * @param url         The URL of the OpenSearch instance to reach
+     * @param trusted     Whether to trust any certificate OpenSearch presents, without verifying its host name either
+     * @param connections The number of connections, each serving a request at a time
+     * @param timeout     The time a request waits for its answer before failing, if any
+     * @param credentials The credentials to answer the challenge of OpenSearch with, or {@code null} for none
+     * @param headers     The headers of every request
+     * @return The OpenSearch client with the given configuration
+     */
+    private static OpenSearchAsyncClient createClient(String url, boolean trusted, int connections, Timeout timeout,
+                                                      @Nullable CredentialsProvider credentials, Header... headers) {
+        AsyncClientConnectionManager connectionManager = createConnectionManager(trusted, connections, timeout);
         return new OpenSearchAsyncClient(ApacheHttpClient5TransportBuilder
                 .builder(toHost(url))
                 .setMapper(getJsonMapper())
-                .setHttpClientConfigCallback(httpClientBuilder -> httpClientBuilder
-                        .setConnectionManager(connectionManager))
-                .setDefaultHeaders(new Header[]{headerApiKey})
+                .setHttpClientConfigCallback(httpClient -> {
+                    RequestCancellation.addTo(httpClient);
+                    return httpClient
+                            .setThreadFactory(new DefaultThreadFactory(THREAD_PREFIX + "opensearch", true))
+                            .setDefaultCredentialsProvider(credentials)
+                            .setConnectionManager(connectionManager);
+                })
+                .setDefaultHeaders(headers)
                 .build());
     }
 
@@ -131,27 +163,72 @@ public final class OpensearchUtils {
      * @throws GeneralSecurityException If there is an issue creating the SSL context
      */
     public static AsyncClientConnectionManager getClientConnectionManager(boolean trustAll) throws GeneralSecurityException {
-        TlsStrategy trustAllStrategy = new DefaultClientTlsStrategy(SSLContexts.custom()
-                .loadTrustMaterial(null, TrustAllStrategy.INSTANCE)
-                .build(), NoopHostnameVerifier.INSTANCE);
+        return getClientConnectionManager(trustAll, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED);
+    }
+
+    /**
+     * Creates a new client connection manager, with a connect timeout and the certificates of the JVM, which the
+     * OpenSearch client only gives the one it builds itself.
+     *
+     * @param trustAll    Whether to trust any certificate, without verifying the host name either
+     * @param connections The number of connections, each serving a request at a time
+     * @param timeout     The time a request waits for its answer before failing, if any
+     * @return The connection manager
+     * @throws GeneralSecurityException If there is an issue creating the SSL context
+     */
+    private static AsyncClientConnectionManager getClientConnectionManager(boolean trustAll, int connections, Timeout timeout)
+            throws GeneralSecurityException {
+        TlsStrategy tlsStrategy = trustAll
+                // HttpClient alone verifies the host name, and accepts any, where the JDK would refuse another one
+                ? new DefaultClientTlsStrategy(SSLContexts.custom()
+                        .loadTrustMaterial(null, TrustAllStrategy.INSTANCE)
+                        .build(), HostnameVerificationPolicy.CLIENT, NoopHostnameVerifier.INSTANCE)
+                // Given a verifier, HttpClient verifies the host name itself, rather than leave it to the JDK alone, which
+                // its versions 5.6 to 5.6.3 do not ask to (CVE-2026-71290)
+                : new DefaultClientTlsStrategy(SSLContext.getDefault(), HttpsSupport.getDefaultHostnameVerifier());
         return PoolingAsyncClientConnectionManagerBuilder.create()
-                .setTlsStrategy(trustAll ? trustAllStrategy : null)
+                .setTlsStrategy(tlsStrategy)
+                .setDefaultConnectionConfig(ConnectionConfig.custom()
+                        .setConnectTimeout(CONNECT_TIMEOUT)
+                        .setSocketTimeout(timeout)
+                        .build())
+                .setMaxConnPerRoute(connections)
+                .setMaxConnTotal(connections)
                 .build();
     }
 
     /**
-     * Creates the connection manager of a client, as {@link #getClientConnectionManager(boolean)} does.
+     * Creates the connection manager of a client.
      *
-     * @param trustAll Whether to trust any certificate, without verifying the host name either
+     * @param trustAll    Whether to trust any certificate, without verifying the host name either
+     * @param connections The number of connections, each serving a request at a time
+     * @param timeout     The time a request waits for its answer before failing, if any
      * @return The connection manager
-     * @throws IllegalStateException If the JDK cannot create the SSL context trusting every certificate
+     * @throws IllegalStateException If the JDK cannot create the SSL context
      */
-    private static AsyncClientConnectionManager createConnectionManager(boolean trustAll) {
+    private static AsyncClientConnectionManager createConnectionManager(boolean trustAll, int connections, Timeout timeout) {
         try {
-            return getClientConnectionManager(trustAll);
+            return getClientConnectionManager(trustAll, connections, timeout);
         } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("No SSL context trusting every certificate could be created", e);
+            throw new IllegalStateException("No SSL context could be created", e);
         }
+    }
+
+    /**
+     * Gets how long a request waits for its answer: 80% of the time the library gives its transmission, for it
+     * to fail with a cause of its own rather than being given up on.
+     *
+     * @param options The delivery options
+     * @return The time to wait, a minute when the library waits indefinitely
+     */
+    static Timeout answerTimeout(DeliveryOptions options) {
+        Duration timeout = options.transmissionTimeout();
+        if (timeout == null) {
+            return Timeout.ofMinutes(1);
+        }
+        // Within a year, as the library counts it, since the client adds it to the current time
+        Duration bounded = timeout.compareTo(Duration.ofDays(365)) < 0 ? timeout : Duration.ofDays(365);
+        return Timeout.of(bounded.multipliedBy(8).dividedBy(10));
     }
 
     /**
@@ -167,6 +244,32 @@ public final class OpensearchUtils {
         } catch (URISyntaxException e) {
             throw new IllegalArgumentException("Invalid URL of OpenSearch: " + url, e);
         }
+    }
+
+    /**
+     * Creates the credentials of the given user, sent in answer to the challenge of OpenSearch.
+     *
+     * @param username The username to authenticate
+     * @param password The password corresponding to the given username, or {@code null} for none
+     * @return The provider of the credentials, for any host
+     */
+    private static CredentialsProvider userCredentials(String username, @Nullable String password) {
+        BasicCredentialsProvider credentialsProvider = new BasicCredentialsProvider();
+        credentialsProvider.setCredentials(
+                new AuthScope(null, -1),
+                new UsernamePasswordCredentials(username, password != null ? password.toCharArray() : new char[0])
+        );
+        return credentialsProvider;
+    }
+
+    /**
+     * Creates the header authenticating with the given API key.
+     *
+     * @param apiKey The encoded API key to authenticate
+     * @return The authorization header
+     */
+    private static Header apiKeyAuthorization(String apiKey) {
+        return new BasicHeader("Authorization", "ApiKey " + apiKey);
     }
 
 }
