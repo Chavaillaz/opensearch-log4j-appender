@@ -35,22 +35,23 @@ final class FakeNode implements AutoCloseable {
      * @throws IOException If the node cannot listen
      */
     FakeNode(HttpRequestHandler handler) throws IOException {
-        this(handler, null);
+        this(handler, null, false);
     }
 
     /**
-     * Starts a node on a free port of this machine, over TLS and refusing a client without a certificate.
+     * Starts a node on a free port of this machine, over TLS.
      *
      * @param handler    Answers the requests, each connection having a thread of its own
      * @param sslContext The SSL context with its certificate and those it trusts, or {@code null} to go without TLS
+     * @param clientAuth Whether to refuse a client without a certificate
      * @throws IOException If the node cannot listen
      */
-    FakeNode(HttpRequestHandler handler, @Nullable SSLContext sslContext) throws IOException {
+    FakeNode(HttpRequestHandler handler, @Nullable SSLContext sslContext, boolean clientAuth) throws IOException {
         this.server = ServerBootstrap.bootstrap()
                 // Its own name otherwise, refusing the requests for localhost on a machine with another one
                 .setCanonicalHostName("localhost")
                 .setSslContext(sslContext)
-                .setSslSetupHandler(parameters -> parameters.setNeedClientAuth(true))
+                .setSslSetupHandler(parameters -> parameters.setNeedClientAuth(clientAuth))
                 .register("*", handler)
                 .create();
         this.scheme = sslContext != null ? "https" : "http";
@@ -58,17 +59,18 @@ final class FakeNode implements AutoCloseable {
     }
 
     /**
-     * Creates an SSL context with a certificate of its own for this machine, which it trusts as well.
+     * Creates an SSL context with a certificate of its own, which it trusts as well.
      *
      * @param directory The directory to create the certificate in
+     * @param host      The name of the host the certificate is for
      * @return The SSL context
      * @throws Exception If the certificate cannot be created or read
      */
-    static SSLContext createSslContext(Path directory) throws Exception {
+    static SSLContext createSslContext(Path directory, String host) throws Exception {
         Path keyStore = directory.resolve("node.p12");
         String password = "changeit";
         new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
-                "-genkeypair", "-keyalg", "EC", "-dname", "CN=localhost", "-ext", "san=dns:localhost",
+                "-genkeypair", "-keyalg", "EC", "-dname", "CN=" + host, "-ext", "san=dns:" + host,
                 "-keystore", keyStore.toString(), "-storepass", password)
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()

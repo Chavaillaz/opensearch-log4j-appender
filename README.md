@@ -127,6 +127,11 @@ open would otherwise end up with all those of the client, and nothing be sent an
 The next attempt opens a new connection, for which it has 10 seconds, and as much for its TLS handshake: keep
 `TransmissionTimeout` long enough for that and for the answer.
 
+The certificate of OpenSearch is verified unless `UrlTrusted` is set, along with the host it names. With
+HttpClient 5.6 to 5.6.3, which the dependencies of an application may bring, version 2.0 did not check that host
+(CVE-2026-71290): a node whose certificate does not name the host of `Url` is now refused there as well, and needs
+one that does, or `UrlTrusted`, which needs HttpClient 5.4 or later.
+
 ## XML file example
 
 ```xml

@@ -9,6 +9,8 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.format.DateTimeFormatter;
 import java.util.Iterator;
@@ -21,8 +23,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedTrustManager;
 
 import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.HttpEntity;
@@ -32,6 +37,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.opensearch.client.opensearch._types.OpenSearchException;
 import org.opensearch.client.opensearch.core.BulkResponse;
@@ -185,7 +191,7 @@ class OpensearchLogDeliveryTest {
                 .transmissionTimeout(Duration.ofMillis(100))
                 .build();
         String scheme = http2 ? "https" : "http";
-        try (ServerSocket node = http2 ? listenToHttp2(FakeNode.createSslContext(directory)) : new ServerSocket(0);
+        try (ServerSocket node = http2 ? listenToHttp2(FakeNode.createSslContext(directory, "localhost")) : new ServerSocket(0);
              OpensearchLogDelivery delivery = createDelivery(scheme + "://localhost:" + node.getLocalPort(), options)) {
 
             // When
@@ -242,7 +248,7 @@ class OpensearchLogDeliveryTest {
     @DisplayName("Closes the connection of a transmission given up on while it opened")
     void testConnectionGivenUpOnEnds(@TempDir Path directory) throws Exception {
         // Given: a node accepting a connection, without beginning the TLS handshake
-        try (ServerSocket node = FakeNode.createSslContext(directory).getServerSocketFactory().createServerSocket(0);
+        try (ServerSocket node = FakeNode.createSslContext(directory, "localhost").getServerSocketFactory().createServerSocket(0);
              OpensearchLogDelivery delivery = createDelivery("https://localhost:" + node.getLocalPort(), DeliveryOptions.defaults())) {
             CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(List.of(FIRST));
             try (Socket connection = node.accept()) {
@@ -253,6 +259,37 @@ class OpensearchLogDeliveryTest {
                 // Then: reading it completes the handshake first
                 awaitClose(connection);
             }
+        }
+    }
+
+    @ParameterizedTest(name = "for {0}, trusting any: {1}")
+    @CsvSource({
+            "localhost, false, true",
+            "other.example, false, false",
+            "other.example, true, true"
+    })
+    @DisplayName("Refuses a certificate naming another host, unless told to trust any")
+    void testHostNameIsVerifiedUnlessTrusted(String host, boolean trusted, boolean accepted, @TempDir Path directory)
+            throws Exception {
+        // Given: a node on this machine whose certificate names that host, and a JVM accepting any, leaving it to the client
+        HttpRequestHandler handler = (request, response, context) -> response.setEntity(FakeNode.SUCCESS);
+        SSLContext initial = SSLContext.getDefault();
+        SSLContext.setDefault(createPermissiveContext());
+        try (FakeNode node = new FakeNode(handler, FakeNode.createSslContext(directory, host), false);
+             OpensearchLogDelivery delivery = new OpensearchLogDelivery(OpensearchConfiguration.builder()
+                     .url(node.url())
+                     .urlTrusted(trusted)
+                     .build())) {
+
+            // When
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(List.of(FIRST));
+
+            // Then
+            assertThat(result.handle((outcome, failure) -> failure == null))
+                    .succeedsWithin(Duration.ofSeconds(10))
+                    .isEqualTo(accepted);
+        } finally {
+            SSLContext.setDefault(initial);
         }
     }
 
@@ -337,6 +374,57 @@ class OpensearchLogDeliveryTest {
                 .urlTrusted(true)
                 .deliveryOptions(options)
                 .build());
+    }
+
+    /**
+     * Creates an SSL context accepting any certificate, whatever the host it names, the JDK leaving both to a
+     * trust manager of this type. Only HttpClient can then refuse one, as with its versions not asking the JDK to.
+     *
+     * @return The SSL context
+     * @throws GeneralSecurityException If the JDK cannot create it
+     */
+    private static SSLContext createPermissiveContext() throws GeneralSecurityException {
+        TrustManager trustManager = new X509ExtendedTrustManager() {
+
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                // Accepted
+            }
+
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) {
+                // Accepted
+            }
+
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {
+                // Accepted
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                // Accepted
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) {
+                // Accepted
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {
+                // Accepted
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+
+        };
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(null, new TrustManager[]{trustManager}, null);
+        return sslContext;
     }
 
     /**
