@@ -13,7 +13,9 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 import org.jspecify.annotations.Nullable;
 import org.opensearch.client.opensearch.OpenSearchAsyncClient;
@@ -41,6 +43,11 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
     private final OpenSearchAsyncClient client;
 
     /**
+     * The threads of the client this delivery creates, interrupted on close, unlike those of a client given to it.
+     */
+    private final Queue<Thread> clientThreads = new ConcurrentLinkedQueue<>();
+
+    /**
      * The length of the name of the index the documents are sent to, taken once, a date suffix keeping it
      * the same from one day to the next.
      */
@@ -52,7 +59,9 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
      * @param configuration The configuration to use
      */
     public OpensearchLogDelivery(OpensearchConfiguration configuration) {
-        this(configuration, createClient(configuration));
+        super(configuration);
+        this.client = createClient(configuration, clientThreads::add);
+        this.indexNameLength = configuration.generateIndexName(now()).length();
     }
 
     /**
@@ -175,8 +184,13 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
 
     @Override
     public void close(@Nullable Duration timeout) throws IOException {
-        super.close(timeout);
-        client._transport().close();
+        try {
+            super.close(timeout);
+        } finally {
+            // Ends the connections at once, for which HttpClient waits up to five seconds otherwise
+            clientThreads.forEach(Thread::interrupt);
+            client._transport().close();
+        }
     }
 
 }

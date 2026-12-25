@@ -5,6 +5,8 @@ import static org.opensearch.client.transport.httpclient5.ApacheHttpClient5Trans
 import java.net.URISyntaxException;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
+import java.util.concurrent.ThreadFactory;
+import java.util.function.Consumer;
 import javax.net.ssl.SSLContext;
 
 import org.apache.hc.client5.http.auth.AuthScope;
@@ -64,6 +66,17 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(OpensearchConfiguration configuration) {
+        return createClient(configuration, thread -> {});
+    }
+
+    /**
+     * Creates a new asynchronous OpenSearch client, as {@link #createClient(OpensearchConfiguration)} does.
+     *
+     * @param configuration The configuration to use
+     * @param threads       The recipient of its threads, each as it is created
+     * @return The OpenSearch client with the given configuration
+     */
+    static OpenSearchAsyncClient createClient(OpensearchConfiguration configuration, Consumer<Thread> threads) {
         String url = configuration.getUrl();
         boolean trusted = configuration.isUrlTrusted();
         DeliveryOptions options = configuration.getDeliveryOptions();
@@ -72,11 +85,11 @@ public final class OpensearchUtils {
         String apiKey = configuration.getApiKey();
         String user = configuration.getUser();
         if (apiKey != null && !apiKey.isBlank()) {
-            return createClient(url, trusted, connections, timeout, null, apiKeyAuthorization(apiKey));
+            return createClient(url, trusted, connections, timeout, threads, null, apiKeyAuthorization(apiKey));
         } else if (user != null) {
-            return createClient(url, trusted, connections, timeout, userCredentials(user, configuration.getPassword()));
+            return createClient(url, trusted, connections, timeout, threads, userCredentials(user, configuration.getPassword()));
         } else {
-            return createClient(url, trusted, connections, timeout, null);
+            return createClient(url, trusted, connections, timeout, threads, null);
         }
     }
 
@@ -88,7 +101,7 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(String url, boolean trusted) {
-        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, null);
+        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, thread -> {}, null);
     }
 
     /**
@@ -101,7 +114,7 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(String url, boolean trusted, String username, @Nullable String password) {
-        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, userCredentials(username, password));
+        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, thread -> {}, userCredentials(username, password));
     }
 
     /**
@@ -113,7 +126,7 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(String url, boolean trusted, String apiKey) {
-        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, null, apiKeyAuthorization(apiKey));
+        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, thread -> {}, null, apiKeyAuthorization(apiKey));
     }
 
     /**
@@ -124,11 +137,13 @@ public final class OpensearchUtils {
      * @param trusted     Whether to trust any certificate OpenSearch presents, without verifying its host name either
      * @param connections The number of connections, each serving a request at a time
      * @param timeout     The time a request waits for its answer before failing, if any
+     * @param threads     The recipient of its threads, each as it is created
      * @param credentials The credentials to answer the challenge of OpenSearch with, or {@code null} for none
      * @param headers     The headers of every request
      * @return The OpenSearch client with the given configuration
      */
     private static OpenSearchAsyncClient createClient(String url, boolean trusted, int connections, Timeout timeout,
+                                                      Consumer<Thread> threads,
                                                       @Nullable CredentialsProvider credentials, Header... headers) {
         AsyncClientConnectionManager connectionManager = createConnectionManager(trusted, connections, timeout);
         return new OpenSearchAsyncClient(ApacheHttpClient5TransportBuilder
@@ -136,8 +151,13 @@ public final class OpensearchUtils {
                 .setMapper(getJsonMapper())
                 .setHttpClientConfigCallback(httpClient -> {
                     RequestCancellation.addTo(httpClient);
+                    ThreadFactory factory = new DefaultThreadFactory(THREAD_PREFIX + "opensearch", true);
                     return httpClient
-                            .setThreadFactory(new DefaultThreadFactory(THREAD_PREFIX + "opensearch", true))
+                            .setThreadFactory(task -> {
+                                Thread thread = factory.newThread(task);
+                                threads.accept(thread);
+                                return thread;
+                            })
                             .setDefaultCredentialsProvider(credentials)
                             .setConnectionManager(connectionManager);
                 })
