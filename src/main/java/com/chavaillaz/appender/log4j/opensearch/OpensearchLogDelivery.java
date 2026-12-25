@@ -1,5 +1,6 @@
 package com.chavaillaz.appender.log4j.opensearch;
 
+import static com.chavaillaz.appender.log4j.opensearch.OpensearchUtils.answerTimeout;
 import static com.chavaillaz.appender.log4j.opensearch.OpensearchUtils.createClient;
 import static com.chavaillaz.appender.log4j.opensearch.RequestCancellation.cancellable;
 import static java.time.OffsetDateTime.now;
@@ -25,6 +26,7 @@ import org.opensearch.client.opensearch._types.OpenSearchException;
 import org.opensearch.client.opensearch.core.BulkRequest;
 import org.opensearch.client.opensearch.core.BulkResponse;
 import org.opensearch.client.opensearch.core.bulk.BulkResponseItem;
+import org.opensearch.client.transport.httpclient5.ResponseException;
 
 import com.chavaillaz.appender.TransmissionResult;
 import com.chavaillaz.appender.log4j.AbstractBatchLogDelivery;
@@ -81,6 +83,17 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
 
     @Override
     protected CompletableFuture<TransmissionResult<Map<String, Object>>> sendBulk(List<Map<String, Object>> documents) {
+        return new RequestSplitting<>(documents, this::sendRequest, OpensearchLogDelivery::isTooLarge,
+                answerTimeout(getConfiguration().getDeliveryOptions()), System::nanoTime).send();
+    }
+
+    /**
+     * Sends documents in a single bulk request.
+     *
+     * @param documents The documents to send
+     * @return The future of the outcome, whose cancellation ends the request
+     */
+    private CompletableFuture<TransmissionResult<Map<String, Object>>> sendRequest(List<Map<String, Object>> documents) {
         try {
             BulkRequest.Builder builder = new BulkRequest.Builder();
             for (Map<String, Object> document : documents) {
@@ -103,6 +116,26 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
             // Logged with its cause and retried by the library
             return completedFuture(TransmissionResult.failure(e));
         }
+    }
+
+    /**
+     * Tells whether a request failed because of its size, past the one OpenSearch accepts, or a proxy in front of it,
+     * which answers in a format of its own.
+     * <p>
+     * A proxy may close the connection along with its answer, and the client find it closed as it sends the rest of the
+     * request, before it reads the answer. The JDK then fails with a plain {@link IOException}, "Broken pipe" for
+     * instance, the other failures of a connection having a type of their own.
+     *
+     * @param failure The failure of the request, as the transport of this appender reports it, or another one, such as
+     *                the one for AWS, of a client given to this delivery
+     * @return {@code true} if it did, or was cut short that way
+     */
+    static boolean isTooLarge(Throwable failure) {
+        return switch (failure) {
+            case ResponseException exception -> exception.status() == HttpStatus.SC_REQUEST_TOO_LONG;
+            case OpenSearchException exception -> exception.status() == HttpStatus.SC_REQUEST_TOO_LONG;
+            default -> failure.getClass() == IOException.class;
+        };
     }
 
     /**
