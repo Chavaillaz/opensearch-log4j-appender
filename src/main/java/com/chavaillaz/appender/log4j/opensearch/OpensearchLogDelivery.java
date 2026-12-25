@@ -17,6 +17,7 @@ import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
+import org.apache.hc.core5.http.HttpStatus;
 import org.jspecify.annotations.Nullable;
 import org.opensearch.client.opensearch.OpenSearchAsyncClient;
 import org.opensearch.client.opensearch._types.ErrorResponse;
@@ -36,9 +37,9 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
 
     /**
      * Bytes the action preceding each document adds to a bulk request, the name of the index aside:
-     * {@code {"index":{"_index":""}}} and the line feeds ending both lines.
+     * {@code {"create":{"_index":""}}} and the line feeds ending both lines.
      */
-    private static final int ACTION_OVERHEAD = 25;
+    private static final int ACTION_OVERHEAD = 26;
 
     private final OpenSearchAsyncClient client;
 
@@ -84,8 +85,9 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
             BulkRequest.Builder builder = new BulkRequest.Builder();
             for (Map<String, Object> document : documents) {
                 String index = indexOf(document);
+                // Created rather than indexed, the only operation a data stream accepts
                 builder.operations(operation -> operation
-                        .index(action -> action
+                        .create(action -> action
                                 .index(index)
                                 .document(document)));
             }
@@ -131,7 +133,7 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
     /**
      * Turns the response to a bulk request into the outcome of its transmission: only the documents
      * OpenSearch rejected, for a mapping conflict or a full queue for instance, are retried, the others
-     * being indexed already, and all of them are when the response does not tell them apart.
+     * being created already, and all of them are when the response does not tell them apart.
      *
      * @param documents The documents sent, in the order of the request
      * @param response  The response to the request
@@ -146,12 +148,17 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
             return TransmissionResult.failure(new IllegalStateException(
                     "OpenSearch answered " + items.size() + " items to a bulk of " + documents.size() + " documents"));
         }
+        if (items.stream().allMatch(item -> item.error() == null)) {
+            return TransmissionResult.failure(new IllegalStateException(
+                    "OpenSearch reported errors for a bulk without naming the documents in error"));
+        }
 
         List<Map<String, Object>> rejected = new ArrayList<>();
         BulkResponseItem firstRejection = null;
         for (int i = 0; i < items.size(); i++) {
             BulkResponseItem item = items.get(i);
-            if (item.error() != null) {
+            // A conflict tells that the document is there already, under the _id an ingest pipeline gives it
+            if (item.error() != null && item.status() != HttpStatus.SC_CONFLICT) {
                 rejected.add(documents.get(i));
                 if (firstRejection == null) {
                     firstRejection = item;
@@ -159,8 +166,7 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
             }
         }
         if (firstRejection == null) {
-            return TransmissionResult.failure(new IllegalStateException(
-                    "OpenSearch reported errors for a bulk without naming the documents in error"));
+            return TransmissionResult.success();
         }
 
         BulkResponseItem rejection = firstRejection;

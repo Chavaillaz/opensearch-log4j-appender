@@ -4,7 +4,6 @@ import static com.chavaillaz.appender.log4j.opensearch.OpensearchApiKeyHelper.cr
 import static com.chavaillaz.appender.log4j.opensearch.OpensearchUtils.createClient;
 import static java.net.InetAddress.getLocalHost;
 import static java.time.Duration.ofSeconds;
-import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.logging.log4j.Level.INFO;
 import static org.apache.logging.log4j.LogManager.getRootLogger;
@@ -26,9 +25,10 @@ import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.impl.Log4jLogEvent;
 import org.apache.logging.log4j.message.SimpleMessage;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -48,6 +48,9 @@ class OpensearchAppenderTest {
     public static final DockerImageName IMAGE = DockerImageName
             .parse("opensearchproject/opensearch")
             .withTag("3.10.0");
+
+    // A single cluster for every test, starting one taking most of their time
+    private static final OpenSearchContainer<?> CONTAINER = new OpenSearchContainer<>(IMAGE);
 
     protected static OpensearchAppender createAppender(String url, String username, String password) throws Exception {
         OpensearchAppender.Builder builder = OpensearchAppender.builder();
@@ -78,52 +81,90 @@ class OpensearchAppenderTest {
                 .toList();
     }
 
+    @BeforeAll
+    static void startContainer() {
+        CONTAINER.withSecurityEnabled();
+        CONTAINER.withCopyFileToContainer(
+                MountableFile.forClasspathResource("opensearch-security/config.yml"),
+                "/usr/share/opensearch/config/opensearch-security/config.yml"
+        );
+        CONTAINER.start();
+    }
+
+    @AfterAll
+    static void stopContainer() {
+        CONTAINER.stop();
+    }
+
     @Test
-    // The cluster starts within the test, its image being pulled on the first run of a runner
-    @Timeout(value = 10, unit = MINUTES)
     @DisplayName("Ships an event to the cluster with its fields, its MDC entries and its stack trace")
     void systemTestWithOpensearch() throws Exception {
-        try (OpenSearchContainer<?> container = new OpenSearchContainer<>(IMAGE)) {
-            container.withSecurityEnabled();
-            container.withCopyFileToContainer(
-                    MountableFile.forClasspathResource("opensearch-security/config.yml"),
-                    "/usr/share/opensearch/config/opensearch-security/config.yml"
-            );
-            container.start();
+        // Given
+        String id = UUID.randomUUID().toString();
+        String logger = getRootLogger().getClass().getCanonicalName();
+        OpenSearchClient client = new OpenSearchClient(createClient(CONTAINER.getHttpHostAddress(), URL_TRUSTED, CONTAINER.getUsername(), CONTAINER.getPassword())._transport());
+        OpenSearchClient apiClient = new OpenSearchClient(createClient(CONTAINER.getHttpHostAddress(), URL_TRUSTED, createApiKey(client))._transport());
+        OpensearchAppender appender = createAppender(CONTAINER.getHttpHostAddress(), CONTAINER.getUsername(), CONTAINER.getPassword());
+        ThreadContext.put("key", "value");
 
-            // Given
-            String id = UUID.randomUUID().toString();
-            String logger = getRootLogger().getClass().getCanonicalName();
-            OpenSearchClient client = new OpenSearchClient(createClient(container.getHttpHostAddress(), URL_TRUSTED, container.getUsername(), container.getPassword())._transport());
-            OpenSearchClient apiClient = new OpenSearchClient(createClient(container.getHttpHostAddress(), URL_TRUSTED, createApiKey(client))._transport());
-            OpensearchAppender appender = createAppender(container.getHttpHostAddress(), container.getUsername(), container.getPassword());
-            ThreadContext.put("key", "value");
+        // When
+        appender.start();
+        Log4jLogEvent event = Log4jLogEvent.newBuilder()
+                .setMessage(new SimpleMessage(id))
+                .setLoggerFqcn(logger)
+                .setThrown(new RuntimeException())
+                .setLevel(INFO)
+                .build();
+        appender.append(event);
+        Thread.sleep(ofSeconds(5));
+        appender.stop();
 
-            // When
-            appender.start();
-            Log4jLogEvent event = Log4jLogEvent.newBuilder()
-                    .setMessage(new SimpleMessage(id))
-                    .setLoggerFqcn(logger)
-                    .setThrown(new RuntimeException())
-                    .setLevel(INFO)
-                    .build();
-            appender.append(event);
-            Thread.sleep(ofSeconds(5));
-            appender.stop();
+        // Then
+        List<OpensearchLog> logs = searchLog(apiClient, appender.getLogConfiguration().getIndex(), id);
+        assertThat(logs).hasSize(1);
+        OpensearchLog log = logs.get(0);
+        assertThat(log.host()).isEqualTo(appender.getLogConfiguration().getHost());
+        assertThat(log.environment()).isEqualTo(appender.getLogConfiguration().getEnvironment());
+        assertThat(log.application()).isEqualTo(appender.getLogConfiguration().getApplication());
+        assertThat(log.logger()).isEqualTo(logger);
+        assertThat(log.level()).isEqualTo(INFO.toString());
+        assertThat(log.logmessage()).isEqualTo(id);
+        assertThat(log.key()).isEqualTo("value");
+        assertThat(log.stacktrace()).isNotNull();
+    }
 
-            // Then
-            List<OpensearchLog> logs = searchLog(apiClient, appender.getLogConfiguration().getIndex(), id);
-            assertThat(logs).hasSize(1);
-            OpensearchLog log = logs.get(0);
-            assertThat(log.host()).isEqualTo(appender.getLogConfiguration().getHost());
-            assertThat(log.environment()).isEqualTo(appender.getLogConfiguration().getEnvironment());
-            assertThat(log.application()).isEqualTo(appender.getLogConfiguration().getApplication());
-            assertThat(log.logger()).isEqualTo(logger);
-            assertThat(log.level()).isEqualTo(INFO.toString());
-            assertThat(log.logmessage()).isEqualTo(id);
-            assertThat(log.key()).isEqualTo("value");
-            assertThat(log.stacktrace()).isNotNull();
-        }
+    @Test
+    @DisplayName("Ships an event to a data stream")
+    void testDataStream() throws Exception {
+        // Given: a data stream dating its documents with the date of their event
+        String index = "my-logs";
+        OpenSearchClient client = new OpenSearchClient(createClient(CONTAINER.getHttpHostAddress(), URL_TRUSTED, CONTAINER.getUsername(), CONTAINER.getPassword())._transport());
+        client.indices().putIndexTemplate(template -> template
+                .name(index)
+                .indexPatterns(index)
+                .dataStream(stream -> stream
+                        .timestampField(field -> field.name("datetime"))));
+        OpensearchAppender appender = OpensearchAppender.builder()
+                .setName("my-appender")
+                .setUrl(CONTAINER.getHttpHostAddress())
+                .setUrlTrusted(URL_TRUSTED)
+                .setUser(CONTAINER.getUsername())
+                .setPassword(CONTAINER.getPassword())
+                .setIndex(index)
+                .setCloseTimeout(30_000)
+                .build();
+        appender.start();
+
+        // When
+        appender.append(Log4jLogEvent.newBuilder()
+                .setMessage(new SimpleMessage("message"))
+                .setLevel(INFO)
+                .build());
+        appender.stop();
+
+        // Then
+        client.indices().refresh(refresh -> refresh.index(index));
+        assertThat(client.count(count -> count.index(index)).count()).isEqualTo(1);
     }
 
     @Test

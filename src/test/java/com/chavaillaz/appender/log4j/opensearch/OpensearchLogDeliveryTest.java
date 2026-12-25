@@ -57,19 +57,29 @@ class OpensearchLogDeliveryTest {
 
     private static BulkResponseItem indexed() {
         return BulkResponseItem.of(item -> item
-                .operationType(OperationType.Index)
+                .operationType(OperationType.Create)
                 .index("ha")
                 .status(201));
     }
 
     private static BulkResponseItem rejected() {
         return BulkResponseItem.of(item -> item
-                .operationType(OperationType.Index)
+                .operationType(OperationType.Create)
                 .index("ha")
                 .status(400)
                 .error(error -> error
                         .type("mapper_parsing_exception")
                         .reason("failed to parse field [datetime]")));
+    }
+
+    private static BulkResponseItem conflicting() {
+        return BulkResponseItem.of(item -> item
+                .operationType(OperationType.Create)
+                .index("ha")
+                .status(409)
+                .error(error -> error
+                        .type("version_conflict_engine_exception")
+                        .reason("version conflict, document already exists")));
     }
 
     private static BulkResponse response(boolean errors, BulkResponseItem... items) {
@@ -127,6 +137,18 @@ class OpensearchLogDeliveryTest {
     }
 
     @Test
+    @DisplayName("Does not send again a document the cluster holds already, under the identifier a pipeline gave it")
+    void testDocumentCreatedAlreadyIsDelivered() {
+        // When
+        var result = toResult(List.of(FIRST, SECOND), response(true, indexed(), conflicting()));
+        var withRejection = toResult(List.of(FIRST, SECOND, THIRD), response(true, rejected(), indexed(), conflicting()));
+
+        // Then
+        assertThat(result).isInstanceOf(TransmissionResult.Success.class);
+        assertThat(((TransmissionResult.PartialFailure<Map<String, Object>>) withRejection).rejected()).containsExactly(FIRST);
+    }
+
+    @Test
     @DisplayName("Counts the line of the action along with the document in its size")
     void testSizeCountsTheActionOfTheDocument() throws Exception {
         // Given
@@ -140,7 +162,7 @@ class OpensearchLogDeliveryTest {
         long size = delivery.estimateDocumentSize(FIRST);
 
         // Then: the document, and the action preceding it, with the line feeds ending both lines
-        assertThat(size).isEqualTo(DocumentSizeEstimator.estimate(FIRST) + "{\"index\":{\"_index\":\"logs\"}}".length() + 2);
+        assertThat(size).isEqualTo(DocumentSizeEstimator.estimate(FIRST) + "{\"create\":{\"_index\":\"logs\"}}".length() + 2);
         delivery.close();
     }
 

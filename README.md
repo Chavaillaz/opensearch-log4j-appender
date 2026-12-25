@@ -79,7 +79,7 @@ In the Log4j configuration file, add a new appender `OpensearchAppender` using p
 | Host                       | `${hostName}`               | The name of the host on which the application is running, by default the name of the machine as Log4j2 gives it.                          |
 | Environment                | `local`                     | The name of the environment in which the application is running.                                                                          |
 | Converter                  | `[...].DefaultLogConverter` | The class converting logging events into key/value documents, built through its public constructor taking the configuration.              |
-| Index                      | `ha`                        | The name of the OpenSearch index to which the documents are sent.                                                                         |
+| Index                      | `ha`                        | The name of the OpenSearch index, alias or data stream to which the documents are sent.                                                   |
 | IndexSuffix                | -                           | The suffix added to the index name, the date of each event in a format pattern suitable for `DateTimeFormatter`.                          |
 | Url                        | -                           | The address of OpenSearch in the format `scheme://host:port`.                                                                             |
 | UrlTrusted                 | `false`                     | The flag to trust any certificate OpenSearch presents over HTTPS, a self-signed one for instance, without verifying its host name.        |
@@ -131,6 +131,27 @@ The certificate of OpenSearch is verified unless `UrlTrusted` is set, along with
 HttpClient 5.6 to 5.6.3, which the dependencies of an application may bring, version 2.0 did not check that host
 (CVE-2026-71290): a node whose certificate does not name the host of `Url` is now refused there as well, and needs
 one that does, or `UrlTrusted`, which needs HttpClient 5.4 or later.
+
+### Data streams
+
+The appender creates its documents rather than indexing them, as a data stream requires: `Index` names an index, an
+alias or a data stream. The API key, or the role of the user, needs the permission `indices:data/write/bulk` on the
+cluster, and the action groups `index` and `create_index` on the index, the latter for OpenSearch to create it. A
+document does not replace another one either, as it did before version 2.1 when an ingest pipeline gave both the same
+`_id`.
+
+A data stream also requires a date in each document, `@timestamp` unless its index template names another field:
+`datetime` holds the date of the event in the documents of the default converter. `PUT _index_template/my-logs`
+with:
+
+```json
+{
+  "index_patterns": ["my-logs"],
+  "data_stream": {
+    "timestamp_field": { "name": "datetime" }
+  }
+}
+```
 
 ## XML file example
 
@@ -201,7 +222,7 @@ A change is ready once that passes, which takes:
 
 - **Tests covering it.** They assert with [AssertJ](https://assertj.github.io/doc/), and each is named by a
   sentence saying what the appender does (its `@DisplayName`). A test still running after a minute fails,
-  rather than leaving the build hung on it, the test starting the cluster being given ten minutes.
+  rather than leaving the build hung on it, the start of the cluster being given ten minutes.
 - **Imports in order**, which Checkstyle verifies (see [checkstyle.xml](checkstyle.xml)): the static ones,
   then those of `java`, `javax` and `jakarta`, then those of third parties, then those of `com.chavaillaz`,
   each group sorted alphabetically and separated from the next by a blank line, with no star import and none
