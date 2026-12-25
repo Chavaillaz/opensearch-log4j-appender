@@ -151,6 +151,7 @@ public final class OpensearchUtils {
                 .setMapper(getJsonMapper())
                 .setHttpClientConfigCallback(httpClient -> {
                     RequestCancellation.addTo(httpClient);
+                    EarlyAnswer.addTo(httpClient);
                     ThreadFactory factory = new DefaultThreadFactory(THREAD_PREFIX + "opensearch", true);
                     return httpClient
                             .setThreadFactory(task -> {
