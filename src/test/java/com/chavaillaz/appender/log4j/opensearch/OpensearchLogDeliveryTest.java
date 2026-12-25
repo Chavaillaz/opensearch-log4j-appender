@@ -1,5 +1,6 @@
 package com.chavaillaz.appender.log4j.opensearch;
 
+import static com.chavaillaz.appender.log4j.opensearch.OpensearchLogDelivery.isTooLarge;
 import static com.chavaillaz.appender.log4j.opensearch.OpensearchLogDelivery.toResult;
 import static java.time.OffsetDateTime.now;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -7,19 +8,23 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.format.DateTimeFormatter;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
 import javax.net.ssl.SSLContext;
@@ -29,16 +34,26 @@ import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509ExtendedTrustManager;
 
+import org.apache.hc.core5.http.ClassicHttpRequest;
+import org.apache.hc.core5.http.ClassicHttpResponse;
 import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.core5.http.HttpException;
+import org.apache.hc.core5.http.HttpHeaders;
+import org.apache.hc.core5.http.HttpStatus;
+import org.apache.hc.core5.http.impl.io.DefaultBHttpServerConnection;
 import org.apache.hc.core5.http.io.HttpRequestHandler;
 import org.apache.hc.core5.http.io.entity.EntityTemplate;
+import org.apache.hc.core5.http.io.entity.EntityUtils;
+import org.apache.hc.core5.http.io.entity.StringEntity;
+import org.apache.hc.core5.http.message.BasicClassicHttpResponse;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.opensearch.client.opensearch._types.ErrorResponse;
 import org.opensearch.client.opensearch._types.OpenSearchException;
 import org.opensearch.client.opensearch.core.BulkResponse;
 import org.opensearch.client.opensearch.core.bulk.BulkResponseItem;
@@ -57,19 +72,29 @@ class OpensearchLogDeliveryTest {
 
     private static BulkResponseItem indexed() {
         return BulkResponseItem.of(item -> item
-                .operationType(OperationType.Index)
+                .operationType(OperationType.Create)
                 .index("ha")
                 .status(201));
     }
 
     private static BulkResponseItem rejected() {
         return BulkResponseItem.of(item -> item
-                .operationType(OperationType.Index)
+                .operationType(OperationType.Create)
                 .index("ha")
                 .status(400)
                 .error(error -> error
                         .type("mapper_parsing_exception")
                         .reason("failed to parse field [datetime]")));
+    }
+
+    private static BulkResponseItem conflicting() {
+        return BulkResponseItem.of(item -> item
+                .operationType(OperationType.Create)
+                .index("ha")
+                .status(409)
+                .error(error -> error
+                        .type("version_conflict_engine_exception")
+                        .reason("version conflict, document already exists")));
     }
 
     private static BulkResponse response(boolean errors, BulkResponseItem... items) {
@@ -127,6 +152,18 @@ class OpensearchLogDeliveryTest {
     }
 
     @Test
+    @DisplayName("Does not send again a document the cluster holds already, under the identifier a pipeline gave it")
+    void testDocumentCreatedAlreadyIsDelivered() {
+        // When
+        var result = toResult(List.of(FIRST, SECOND), response(true, indexed(), conflicting()));
+        var withRejection = toResult(List.of(FIRST, SECOND, THIRD), response(true, rejected(), indexed(), conflicting()));
+
+        // Then
+        assertThat(result).isInstanceOf(TransmissionResult.Success.class);
+        assertThat(((TransmissionResult.PartialFailure<Map<String, Object>>) withRejection).rejected()).containsExactly(FIRST);
+    }
+
+    @Test
     @DisplayName("Counts the line of the action along with the document in its size")
     void testSizeCountsTheActionOfTheDocument() throws Exception {
         // Given
@@ -140,7 +177,7 @@ class OpensearchLogDeliveryTest {
         long size = delivery.estimateDocumentSize(FIRST);
 
         // Then: the document, and the action preceding it, with the line feeds ending both lines
-        assertThat(size).isEqualTo(DocumentSizeEstimator.estimate(FIRST) + "{\"index\":{\"_index\":\"logs\"}}".length() + 2);
+        assertThat(size).isEqualTo(DocumentSizeEstimator.estimate(FIRST) + "{\"create\":{\"_index\":\"logs\"}}".length() + 2);
         delivery.close();
     }
 
@@ -262,6 +299,29 @@ class OpensearchLogDeliveryTest {
         }
     }
 
+    @ParameterizedTest(name = "over HTTP/2: {0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("Closes without giving a request in flight more time")
+    void testCloseEndsTheRequestInFlight(boolean http2, @TempDir Path directory) throws Exception {
+        // Given: a node never answering the request it received
+        String scheme = http2 ? "https" : "http";
+        try (ServerSocket node = http2 ? listenToHttp2(FakeNode.createSslContext(directory, "localhost")) : new ServerSocket(0);
+             OpensearchLogDelivery delivery = createDelivery(scheme + "://localhost:" + node.getLocalPort(), DeliveryOptions.defaults())) {
+            delivery.sendBulk(List.of(FIRST));
+            try (Socket connection = node.accept()) {
+                assertThat(connection.getInputStream().read()).isNotNegative();
+
+                // When
+                long start = System.nanoTime();
+                delivery.close(Duration.ZERO);
+                Duration elapsed = Duration.ofNanos(System.nanoTime() - start);
+
+                // Then: before the five seconds HttpClient gives it by itself
+                assertThat(elapsed).isLessThan(Duration.ofSeconds(5));
+            }
+        }
+    }
+
     @ParameterizedTest(name = "for {0}, trusting any: {1}")
     @CsvSource({
             "localhost, false, true",
@@ -317,6 +377,103 @@ class OpensearchLogDeliveryTest {
             // Then
             assertThat(CompletableFuture.allOf(results)).succeedsWithin(Duration.ofSeconds(10));
         }
+    }
+
+    @Test
+    @DisplayName("Leaves it to the library to send a refused request again")
+    void testRefusedRequestIsSentOnce() throws Exception {
+        // Given: a node refusing every request for now
+        AtomicInteger requests = new AtomicInteger();
+        HttpRequestHandler handler = (request, response, context) -> {
+            requests.incrementAndGet();
+            response.setCode(HttpStatus.SC_TOO_MANY_REQUESTS);
+        };
+        try (FakeNode node = new FakeNode(handler);
+             OpensearchLogDelivery delivery = createDelivery(node.url(), DeliveryOptions.defaults())) {
+
+            // When
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(List.of(FIRST, SECOND));
+
+            // Then
+            assertThat(result).failsWithin(Duration.ofSeconds(10));
+            assertThat(requests).hasValue(1);
+        }
+    }
+
+    @ParameterizedTest(name = "answering {0}")
+    @CsvSource(delimiter = '|', value = {
+            "application/json | {\"error\": {\"type\": \"content_too_long_exception\"}, \"status\": 413}",
+            "text/html | <html>413 Request Entity Too Large</html>"
+    })
+    @DisplayName("Sends a request refused because of its size again in halves, be it by the cluster or by a proxy")
+    void testRequestTooLargeIsSentInHalves(String contentType, String answer) throws Exception {
+        // Given: a node not accepting both documents at once
+        List<String> accepted = new CopyOnWriteArrayList<>();
+        HttpRequestHandler handler = (request, response, context) -> {
+            String body = EntityUtils.toString(request.getEntity());
+            if (body.contains("first") && body.contains("second")) {
+                response.setCode(HttpStatus.SC_REQUEST_TOO_LONG);
+                response.setEntity(new StringEntity(answer, ContentType.create(contentType)));
+            } else {
+                accepted.add(body);
+                response.setEntity(FakeNode.SUCCESS);
+            }
+        };
+        try (FakeNode node = new FakeNode(handler);
+             OpensearchLogDelivery delivery = createDelivery(node.url(), DeliveryOptions.defaults())) {
+
+            // When
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(List.of(FIRST, SECOND));
+
+            // Then
+            assertThat(result).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(TransmissionResult.success());
+            assertThat(accepted).satisfiesExactly(
+                    body -> assertThat(body).contains("first"),
+                    body -> assertThat(body).contains("second"));
+        }
+    }
+
+    @Test
+    @DisplayName("Tells a request refused because of its size as the transport for AWS reports it")
+    void testRequestTooLargeForAnotherTransport() {
+        // Given
+        OpenSearchException refusal = new OpenSearchException(ErrorResponse.of(response -> response
+                .status(413)
+                .error(error -> error
+                        .type("http_exception")
+                        .reason("server returned 413"))));
+
+        // When / Then
+        assertThat(isTooLarge(refusal)).isTrue();
+    }
+
+    @Test
+    @DisplayName("Sends a request again in halves when the connection is closed along with its refusal")
+    void testRequestCutShortIsSentInHalves() throws Exception {
+        // Given: 8 MB for a node accepting 1 MiB, which closes the connection without reading the rest
+        List<Map<String, Object>> documents = Collections.nCopies(80, Map.of("logmessage", "x".repeat(100_000)));
+        try (ServerSocket node = new ServerSocket(0);
+             OpensearchLogDelivery delivery = createDelivery("http://localhost:" + node.getLocalPort(), DeliveryOptions.defaults())) {
+            Thread.startVirtualThread(() -> acceptSmallRequests(node, 1 << 20));
+
+            // When
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(documents);
+
+            // Then: whether the client reads the refusal, or first fails to send the rest
+            assertThat(result).succeedsWithin(Duration.ofSeconds(30)).isEqualTo(TransmissionResult.success());
+        }
+    }
+
+    @Test
+    @DisplayName("Takes a connection closed as a request is being sent for a refusal because of its size")
+    void testConnectionClosedAsARequestIsSent() {
+        // Given: the failures of the JDK, writing to a connection the node closed, and reading from it
+        IOException sending = new IOException("Broken pipe");
+        IOException waiting = new SocketException("Connection reset");
+
+        // When / Then
+        assertThat(isTooLarge(sending)).isTrue();
+        assertThat(isTooLarge(waiting)).isFalse();
     }
 
     @Test
@@ -440,6 +597,34 @@ class OpensearchLogDeliveryTest {
         parameters.setApplicationProtocols(new String[]{"h2"});
         server.setSSLParameters(parameters);
         return server;
+    }
+
+    /**
+     * Answers requests, one per connection, which it closes at once: those of up to a given size with a success, and
+     * the others with a refusal, the rest of them unread.
+     *
+     * @param node  The server socket to answer the requests of, until it is closed
+     * @param limit The size to accept in bytes
+     */
+    private static void acceptSmallRequests(ServerSocket node, int limit) {
+        while (!node.isClosed()) {
+            try (DefaultBHttpServerConnection connection = new DefaultBHttpServerConnection(null, null)) {
+                connection.bind(node.accept());
+                ClassicHttpRequest request = connection.receiveRequestHeader();
+                connection.receiveRequestEntity(request);
+                boolean accepted = request.getEntity().getContent().readNBytes(limit + 1).length <= limit;
+
+                ClassicHttpResponse response = new BasicClassicHttpResponse(accepted ? HttpStatus.SC_OK : HttpStatus.SC_REQUEST_TOO_LONG);
+                response.setEntity(accepted ? FakeNode.SUCCESS : new StringEntity(""));
+                response.setHeader(HttpHeaders.CONNECTION, "close");
+                response.setHeader(HttpHeaders.CONTENT_TYPE, response.getEntity().getContentType());
+                response.setHeader(HttpHeaders.CONTENT_LENGTH, response.getEntity().getContentLength());
+                connection.sendResponseHeader(response);
+                connection.sendResponseEntity(response);
+            } catch (HttpException | IOException e) {
+                // The client is gone, or the test over
+            }
+        }
     }
 
     /**

@@ -79,7 +79,7 @@ In the Log4j configuration file, add a new appender `OpensearchAppender` using p
 | Host                       | `${hostName}`               | The name of the host on which the application is running, by default the name of the machine as Log4j2 gives it.                          |
 | Environment                | `local`                     | The name of the environment in which the application is running.                                                                          |
 | Converter                  | `[...].DefaultLogConverter` | The class converting logging events into key/value documents, built through its public constructor taking the configuration.              |
-| Index                      | `ha`                        | The name of the OpenSearch index to which the documents are sent.                                                                         |
+| Index                      | `ha`                        | The name of the OpenSearch index, alias or data stream to which the documents are sent.                                                   |
 | IndexSuffix                | -                           | The suffix added to the index name, the date of each event in a format pattern suitable for `DateTimeFormatter`.                          |
 | Url                        | -                           | The address of OpenSearch in the format `scheme://host:port`.                                                                             |
 | UrlTrusted                 | `false`                     | The flag to trust any certificate OpenSearch presents over HTTPS, a self-signed one for instance, without verifying its host name.        |
@@ -93,7 +93,7 @@ In the Log4j configuration file, add a new appender `OpensearchAppender` using p
 | MaxPendingDocuments        | `10000`                     | The maximum number of documents waiting to be sent or retried, sent once reached, or the oldest discarded past it during a retry backoff. |
 | MaxRequestDocuments        | `2147483647`                | The maximum number of documents in a bulk request, a bigger batch being split into several requests.                                      |
 | MaxPendingBytes            | `9223372036854775807`       | The maximum estimated size (bytes) of the documents waiting to be sent or retried, bounding them as `MaxPendingDocuments` does.           |
-| MaxRequestBytes            | `10485760`                  | The maximum estimated size (bytes) of a bulk request, a heavier batch being split into several requests.                                  |
+| MaxRequestBytes            | `5242880`                   | The maximum estimated size (bytes) of a bulk request, a heavier batch being split into several requests.                                  |
 | MaxConsecutiveFailures     | `5`                         | The maximum number of failed attempts in a row for the same documents before they are discarded.                                          |
 | MaxQueuedEvents            | `10000`                     | The maximum number of events waiting to be converted, the oldest one being discarded past it.                                             |
 | RetryBackoff               | `1000`                      | The base delay (ms) before retrying a failed transmission, doubling with each consecutive failure, `0` retrying at once.                  |
@@ -119,7 +119,13 @@ appender built on the common library takes, the latter tuning the delivery of th
 `MaxRequestBytes` keeps each bulk request under the `http.max_content_length` of OpenSearch (100MB by
 default), so that the documents piling up during an outage are sent back in several requests rather than
 in a single one OpenSearch refuses for its size: raise it along with that setting, or lower it for a
-cluster accepting less.
+cluster accepting less, or for a proxy in front of it, such as nginx (1MB by default).
+
+The size of a request is an estimate, which leaves out the characters JSON escapes, such as the line feeds of a
+stack trace. A request refused for its size all the same, or cut short by a node closing the connection on it, is
+sent again in two halves, one after the other, and so on down to a single document, which is then refused like any
+other: a warning of the status logger tells when a lower `MaxRequestBytes` would avoid this. The halves share the
+`TransmissionTimeout` of a single request, and the documents no time is left for are sent again later.
 
 A bulk request left without an answer for 80% of `TransmissionTimeout`, 48 seconds by default, or for a minute
 when it is `0`, fails and has its connection closed. A node or a proxy that hangs while keeping its connections
@@ -131,6 +137,42 @@ The certificate of OpenSearch is verified unless `UrlTrusted` is set, along with
 HttpClient 5.6 to 5.6.3, which the dependencies of an application may bring, version 2.0 did not check that host
 (CVE-2026-71290): a node whose certificate does not name the host of `Url` is now refused there as well, and needs
 one that does, or `UrlTrusted`, which needs HttpClient 5.4 or later.
+
+### Data streams
+
+The appender creates its documents rather than indexing them, as a data stream requires: `Index` names an index, an
+alias or a data stream. The API key, or the role of the user, needs the permission `indices:data/write/bulk` on the
+cluster, and the action groups `index` and `create_index` on the index, the latter for OpenSearch to create it. A
+document does not replace another one either, as it did before version 2.1 when an ingest pipeline gave both the same
+`_id`.
+
+A data stream also requires a date in each document, `@timestamp` unless its index template names another field:
+`datetime` holds the date of the event in the documents of the default converter. `PUT _index_template/my-logs`
+with:
+
+```json
+{
+  "index_patterns": ["my-logs"],
+  "data_stream": {
+    "timestamp_field": { "name": "datetime" }
+  }
+}
+```
+
+### Shutdown
+
+Log4j2 stops the appender when the JVM ends, and the appender then sends the documents it still holds, for
+`CloseTimeout` at most. With the Servlet API on the class path, Log4j2 takes the application for one its servlet
+container stops, and installs no shutdown hook. Nothing stops the appender when the JVM ends, and the documents it
+still holds are neither sent nor reported as dropped.
+
+In a servlet container, add `org.apache.logging.log4j:log4j-jakarta-web`, in the version of your Log4j2, which stops
+the appenders along with the web application: without it, their threads outlive that application as well. It gives
+each of them 30 seconds, whatever `shutdownTimeout` and `CloseTimeout` say, unless the context parameter
+`log4j.stop.timeout` sets another number of seconds. In any other program, one embedding its server included, put
+`log4j2.shutdownHookEnabled = true` in a `log4j2.component.properties` file on the class path, or end with
+`LogManager.shutdown()`. A Spring Boot application started by its `main` method needs neither, Spring Boot stopping
+Log4j2 itself.
 
 ## XML file example
 
@@ -201,7 +243,7 @@ A change is ready once that passes, which takes:
 
 - **Tests covering it.** They assert with [AssertJ](https://assertj.github.io/doc/), and each is named by a
   sentence saying what the appender does (its `@DisplayName`). A test still running after a minute fails,
-  rather than leaving the build hung on it, the test starting the cluster being given ten minutes.
+  rather than leaving the build hung on it, the start of the cluster being given ten minutes.
 - **Imports in order**, which Checkstyle verifies (see [checkstyle.xml](checkstyle.xml)): the static ones,
   then those of `java`, `javax` and `jakarta`, then those of third parties, then those of `com.chavaillaz`,
   each group sorted alphabetically and separated from the next by a blank line, with no star import and none
@@ -216,10 +258,11 @@ the `clean` keeping the data of an earlier build out of it.
 
 ### Releasing
 
-A release is made by the maintainer, from a clean working tree: `sh release.sh` asks for the version, sets it
-in the POM, and pushes that commit as a tag of the same name. `master` then moves to the next minor version,
-such as `2.2.0-SNAPSHOT` after `2.1.0`, unless it builds a later one already, in a commit of its own to push
-with the next ones: Maven sorts the snapshot of a version before its release.
+A release is made by the maintainer, from a clean working tree of `master` as it is on GitHub, or of the branch
+of an earlier version (such as `2.2.x`): `sh release.sh` asks for the version, sets it in the POM, and pushes
+that commit as a tag of the same name. `master` then moves to the next minor version, such as `2.2.0-SNAPSHOT`
+after `2.1.0`, unless it builds a later one already, in a commit of its own to push before the next release:
+Maven sorts the snapshot of a version before its release.
 Publishing a GitHub release for that tag then starts the [workflow](.github/workflows/maven-publish.yml)
 building, signing and publishing the artifacts to Maven Central, and publishing the JAR to GitHub Packages. The
 same workflow publishes the snapshot of `master` to GitHub Packages once the code quality checks pass on a push,
