@@ -21,6 +21,8 @@ module com.chavaillaz.appender.log4j.opensearch {
     // modules it loads classes from are resolved along with it on the module path
     requires jakarta.json;
     requires org.apache.commons.logging;
+    requires org.slf4j;
+    requires jdk.net;
 
     exports com.chavaillaz.appender.log4j.opensearch;
     opens com.chavaillaz.appender.log4j.opensearch to org.apache.logging.log4j.core;
