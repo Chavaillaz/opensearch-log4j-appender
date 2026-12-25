@@ -159,6 +159,21 @@ with:
 }
 ```
 
+### Shutdown
+
+Log4j2 stops the appender when the JVM ends, and the appender then sends the documents it still holds, for
+`CloseTimeout` at most. With the Servlet API on the class path, Log4j2 takes the application for one its servlet
+container stops, and installs no shutdown hook. Nothing stops the appender when the JVM ends, and the documents it
+still holds are neither sent nor reported as dropped.
+
+In a servlet container, add `org.apache.logging.log4j:log4j-jakarta-web`, in the version of your Log4j2, which stops
+the appenders along with the web application: without it, their threads outlive that application as well. It gives
+each of them 30 seconds, whatever `shutdownTimeout` and `CloseTimeout` say, unless the context parameter
+`log4j.stop.timeout` sets another number of seconds. In any other program, one embedding its server included, put
+`log4j2.shutdownHookEnabled = true` in a `log4j2.component.properties` file on the class path, or end with
+`LogManager.shutdown()`. A Spring Boot application started by its `main` method needs neither, Spring Boot stopping
+Log4j2 itself.
+
 ## XML file example
 
 ```xml
