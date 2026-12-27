@@ -374,6 +374,36 @@ class OpensearchLogDeliveryTest {
     }
 
     @Test
+    @DisplayName("Gives the user and the password to the host of its address, not to another one it redirects to")
+    void testCredentialsStayWithTheirHost() throws Exception {
+        // Given: a node redirecting to another host, which asks for credentials
+        List<String> received = new CopyOnWriteArrayList<>();
+        HttpRequestHandler login = (request, response, context) -> {
+            received.add("other host, " + request.getFirstHeader("Authorization"));
+            response.setCode(401);
+            response.setHeader("WWW-Authenticate", "Basic realm=\"login\"");
+        };
+        try (FakeNode other = new FakeNode(login);
+             FakeNode node = new FakeNode((request, response, context) -> {
+                 received.add("node, " + request.getFirstHeader("Authorization"));
+                 response.setCode(307);
+                 response.setHeader("Location", other.url().replace("localhost", "127.0.0.1"));
+             });
+             OpensearchLogDelivery delivery = new OpensearchLogDelivery(OpensearchConfiguration.builder()
+                     .url(node.url())
+                     .user("admin")
+                     .password("secret")
+                     .build())) {
+
+            // When
+            assertThat(delivery.sendBulk(List.of(FIRST))).failsWithin(Duration.ofSeconds(10));
+
+            // Then
+            assertThat(received).containsExactly("node, Authorization: Basic YWRtaW46c2VjcmV0", "other host, null");
+        }
+    }
+
+    @Test
     @DisplayName("Sends as many requests at once as the delivery options allow")
     void testRequestsSentAtOnce() throws Exception {
         // Given: a node answering once it received all of them, more than the client opens connections by default

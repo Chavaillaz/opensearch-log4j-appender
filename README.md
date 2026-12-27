@@ -141,6 +141,9 @@ HttpClient 5.6 to 5.6.3, which the dependencies of an application may bring, ver
 (CVE-2026-71290): a node whose certificate does not name the host of `Url` is now refused there as well, and needs
 one that does, or `UrlTrusted`, which needs HttpClient 5.4 or later.
 
+The user and the password go to the host of `Url` alone, and over TLS alone when it names `https`. Version 2.0 also
+gave them to any other host a request was redirected to: `Url` has to name the one asking for them.
+
 ### Data streams
 
 The appender creates its documents rather than indexing them, as a data stream requires: `Index` names an index, an

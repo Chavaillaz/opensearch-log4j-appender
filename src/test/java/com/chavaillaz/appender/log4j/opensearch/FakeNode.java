@@ -53,6 +53,8 @@ final class FakeNode implements AutoCloseable {
                 .setSslContext(sslContext)
                 .setSslSetupHandler(parameters -> parameters.setNeedClientAuth(clientAuth))
                 .register("*", handler)
+                // As another host to the client
+                .register("127.0.0.1", "*", handler)
                 .create();
         this.scheme = sslContext != null ? "https" : "http";
         this.server.start();
