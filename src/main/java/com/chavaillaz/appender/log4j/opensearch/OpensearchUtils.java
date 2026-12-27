@@ -260,6 +260,10 @@ public final class OpensearchUtils {
      * @throws IllegalArgumentException If the address is not in that format
      */
     private static HttpHost toHost(String url) {
+        if (url.contains("@")) {
+            // Without the address, whose credentials would be printed
+            throw new IllegalArgumentException("Invalid URL of OpenSearch: the credentials go to User and Password, or ApiKey");
+        }
         try {
             return HttpHost.create(url);
         } catch (URISyntaxException e) {
