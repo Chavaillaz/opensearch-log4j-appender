@@ -132,7 +132,8 @@ public class OpensearchAppender extends AbstractLogDeliveryAppender<OpensearchCo
         }
 
         /**
-         * The address of OpenSearch, in the format {@code scheme://host:port}, which the appender requires.
+         * The address of OpenSearch, in the format {@code scheme://host:port}, which the appender requires. It is
+         * refused with credentials, which go to the user and the password, or to the API key.
          *
          * @return The address
          */

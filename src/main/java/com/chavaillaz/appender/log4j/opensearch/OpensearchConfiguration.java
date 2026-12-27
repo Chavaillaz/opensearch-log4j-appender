@@ -216,8 +216,8 @@ public final class OpensearchConfiguration implements LogConfiguration {
     }
 
     /**
-     * Lists every setting with its value, but the password and the API key, which a log printing the
-     * configuration would otherwise give away.
+     * Lists every setting with its value, but the password, the API key and the credentials an address may hold by
+     * mistake, which a log printing the configuration would otherwise give away.
      *
      * @return The settings, as {@code OpensearchConfiguration[application=myApplication, ...]}
      */
@@ -228,7 +228,7 @@ public final class OpensearchConfiguration implements LogConfiguration {
                 + ", environment=" + environment
                 + ", index=" + index
                 + ", indexSuffix=" + indexSuffix
-                + ", url=" + url
+                + ", url=" + String.valueOf(url).replaceFirst("^.*@", "*****@")
                 + ", urlTrusted=" + urlTrusted
                 + ", user=" + user
                 + ", deliveryOptions=" + deliveryOptions + "]";
