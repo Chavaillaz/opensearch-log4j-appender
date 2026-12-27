@@ -5,6 +5,7 @@ import static com.chavaillaz.appender.log4j.opensearch.OpensearchUtils.createCli
 import static com.chavaillaz.appender.log4j.opensearch.RequestCancellation.cancellable;
 import static java.time.OffsetDateTime.now;
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static java.util.stream.Collectors.partitioningBy;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -27,6 +28,7 @@ import org.opensearch.client.opensearch.core.BulkRequest;
 import org.opensearch.client.opensearch.core.BulkResponse;
 import org.opensearch.client.opensearch.core.bulk.BulkResponseItem;
 import org.opensearch.client.transport.httpclient5.ResponseException;
+import org.opensearch.client.util.BinaryData;
 
 import com.chavaillaz.appender.TransmissionResult;
 import com.chavaillaz.appender.log4j.AbstractBatchLogDelivery;
@@ -107,14 +109,69 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
 
             // Completed by a thread of the client once answered, the library handling the result on its own
             CompletableFuture<BulkResponse> request = cancellable(() -> client.bulk(builder.build()));
+            if (request.isCompletedExceptionally() && !documents.stream().allMatch(this::isWritable)) {
+                // A client given to this delivery, such as the one for AWS, may report it there rather than throw it.
+                // Any other failure, such as a refusal because of the size, is left to RequestSplitting
+                return sendWritable(documents, request.exceptionNow());
+            }
             CompletableFuture<TransmissionResult<Map<String, Object>>> result = request
                     .thenApply(response -> toResult(documents, response));
             // Cancelled by the library giving up on the transmission, which does not reach the request by itself
             result.whenComplete((outcome, failure) -> request.cancel(true));
             return result;
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            // Throwable: writing a document may overflow the stack, or fail with any error of the objects it holds
+            return sendWritable(documents, e);
+        }
+    }
+
+    /**
+     * Sends the documents of a request that could not be written, without those at fault, which are refused on their
+     * own rather than along with all the others.
+     *
+     * @param documents The documents of the request
+     * @param failure   The reason why it could not be written
+     * @return The future of the outcome, whose cancellation ends the request
+     */
+    private CompletableFuture<TransmissionResult<Map<String, Object>>> sendWritable(List<Map<String, Object>> documents,
+                                                                                   Throwable failure) {
+        Map<Boolean, List<Map<String, Object>>> parts = documents.stream().collect(partitioningBy(this::isWritable));
+        List<Map<String, Object>> writable = parts.get(true);
+        List<Map<String, Object>> refused = parts.get(false);
+        if (writable.isEmpty() || refused.isEmpty()) {
             // Logged with its cause and retried by the library
-            return completedFuture(TransmissionResult.failure(e));
+            return completedFuture(TransmissionResult.failure(failure));
+        }
+
+        CompletableFuture<TransmissionResult<Map<String, Object>>> request = sendRequest(writable);
+        CompletableFuture<TransmissionResult<Map<String, Object>>> result = request.thenApply(sent -> {
+            if (sent instanceof TransmissionResult.Failure) {
+                return sent;
+            }
+            List<Map<String, Object>> rejected = new ArrayList<>(refused);
+            if (sent instanceof TransmissionResult.PartialFailure<Map<String, Object>> partial) {
+                rejected.addAll(partial.rejected());
+            }
+            return TransmissionResult.partialFailure(rejected, failure);
+        });
+        result.whenComplete((outcome, cause) -> request.cancel(true));
+        return result;
+    }
+
+    /**
+     * Tells whether a document can be written in a request, along with the name of its index: not one holding itself
+     * for instance.
+     *
+     * @param document The document to write
+     * @return {@code true} if it can
+     */
+    private boolean isWritable(Map<String, Object> document) {
+        try {
+            indexOf(document);
+            BinaryData.of(document, client._transport().jsonpMapper());
+            return true;
+        } catch (Throwable e) {
+            return false;
         }
     }
 

@@ -2,6 +2,7 @@ package com.chavaillaz.appender.log4j.opensearch;
 
 import static com.chavaillaz.appender.log4j.opensearch.OpensearchLogDelivery.isTooLarge;
 import static com.chavaillaz.appender.log4j.opensearch.OpensearchLogDelivery.toResult;
+import static com.chavaillaz.appender.log4j.opensearch.OpensearchUtils.createClient;
 import static java.time.OffsetDateTime.now;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -16,6 +17,7 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.format.DateTimeFormatter;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -53,8 +55,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.opensearch.client.opensearch.OpenSearchAsyncClient;
 import org.opensearch.client.opensearch._types.ErrorResponse;
 import org.opensearch.client.opensearch._types.OpenSearchException;
+import org.opensearch.client.opensearch.core.BulkRequest;
 import org.opensearch.client.opensearch.core.BulkResponse;
 import org.opensearch.client.opensearch.core.bulk.BulkResponseItem;
 import org.opensearch.client.opensearch.core.bulk.OperationType;
@@ -69,6 +73,22 @@ class OpensearchLogDeliveryTest {
     private static final Map<String, Object> FIRST = Map.of("logmessage", "first");
     private static final Map<String, Object> SECOND = Map.of("logmessage", "second");
     private static final Map<String, Object> THIRD = Map.of("logmessage", "third");
+
+    /**
+     * A document holding itself, which cannot be written.
+     */
+    private static final Map<String, Object> CYCLIC = new HashMap<>();
+
+    /**
+     * A document whose writing fails with an error rather than an exception.
+     */
+    private static final Map<String, Object> OVERFLOWING = Map.of("values", (Iterable<?>) () -> {
+        throw new StackOverflowError();
+    });
+
+    static {
+        CYCLIC.put("self", CYCLIC);
+    }
 
     private static BulkResponseItem indexed() {
         return BulkResponseItem.of(item -> item
@@ -434,17 +454,32 @@ class OpensearchLogDeliveryTest {
     }
 
     @Test
-    @DisplayName("Tells a request refused because of its size as the transport for AWS reports it")
-    void testRequestTooLargeForAnotherTransport() {
-        // Given
+    @DisplayName("Sends a request refused because of its size again in halves with the transport for AWS as well")
+    void testRequestTooLargeForAnotherTransport() throws Exception {
+        // Given: a client not accepting both documents at once, which it reports before it returns
         OpenSearchException refusal = new OpenSearchException(ErrorResponse.of(response -> response
                 .status(413)
                 .error(error -> error
                         .type("http_exception")
                         .reason("server returned 413"))));
+        var client = new OpenSearchAsyncClient(createClient("http://localhost:9200", true)._transport()) {
 
-        // When / Then
-        assertThat(isTooLarge(refusal)).isTrue();
+            @Override
+            public CompletableFuture<BulkResponse> bulk(BulkRequest request) {
+                return request.operations().size() > 1
+                        ? CompletableFuture.failedFuture(refusal)
+                        : CompletableFuture.completedFuture(response(false));
+            }
+
+        };
+        try (var delivery = new OpensearchLogDelivery(OpensearchConfiguration.builder().build(), client)) {
+
+            // When
+            var result = delivery.sendBulk(List.of(FIRST, SECOND));
+
+            // Then
+            assertThat(result).isCompletedWithValue(TransmissionResult.success());
+        }
     }
 
     @Test
@@ -461,6 +496,99 @@ class OpensearchLogDeliveryTest {
 
             // Then: whether the client reads the refusal, or first fails to send the rest
             assertThat(result).succeedsWithin(Duration.ofSeconds(30)).isEqualTo(TransmissionResult.success());
+        }
+    }
+
+    @Test
+    @DisplayName("Refuses the documents that cannot be written on their own, sending the others")
+    void testUnwritableDocumentsAreRefusedAlone() throws Exception {
+        // Given
+        List<String> received = new CopyOnWriteArrayList<>();
+        HttpRequestHandler handler = (request, response, context) -> {
+            received.add(EntityUtils.toString(request.getEntity()));
+            response.setEntity(FakeNode.SUCCESS);
+        };
+        try (FakeNode node = new FakeNode(handler);
+             OpensearchLogDelivery delivery = createDelivery(node.url(), DeliveryOptions.defaults())) {
+
+            // When
+            var result = delivery.sendBulk(List.of(OVERFLOWING, FIRST, CYCLIC, SECOND)).get(10, TimeUnit.SECONDS);
+
+            // Then: the others in a single request, as usual
+            assertThat(result).isInstanceOf(TransmissionResult.PartialFailure.class);
+            var partial = (TransmissionResult.PartialFailure<Map<String, Object>>) result;
+            assertThat(partial.rejected()).containsExactly(OVERFLOWING, CYCLIC);
+            assertThat(partial.cause()).isInstanceOf(StackOverflowError.class);
+            assertThat(received).singleElement().asString().contains("first", "second");
+        }
+    }
+
+    @Test
+    @DisplayName("Refuses them on their own as well when the client reports them as a failed request")
+    void testUnwritableDocumentsReportedAsAFailedRequest() throws Exception {
+        // Given: a client throwing nothing, as the one for AWS
+        try (FakeNode node = new FakeNode((request, response, context) -> response.setEntity(FakeNode.SUCCESS));
+             OpensearchLogDelivery delivery = new OpensearchLogDelivery(OpensearchConfiguration.builder()
+                     .url(node.url())
+                     .build(), new OpenSearchAsyncClient(createClient(node.url(), true)._transport()) {
+
+                 @Override
+                 public CompletableFuture<BulkResponse> bulk(BulkRequest request) {
+                     try {
+                         return super.bulk(request);
+                     } catch (Throwable e) {
+                         return CompletableFuture.failedFuture(e);
+                     }
+                 }
+
+             })) {
+
+            // When
+            var result = delivery.sendBulk(List.of(FIRST, CYCLIC)).get(10, TimeUnit.SECONDS);
+
+            // Then
+            assertThat(((TransmissionResult.PartialFailure<Map<String, Object>>) result).rejected()).containsExactly(CYCLIC);
+        }
+    }
+
+    @Test
+    @DisplayName("Hands back the documents the cluster refuses along with those that cannot be written")
+    void testUnwritableDocumentsAmongRefusedOnes() throws Exception {
+        // Given: a node refusing the second of the others, then both of them
+        String created = "{\"create\": {\"_index\": \"ha\", \"status\": 201}}";
+        String refused = "{\"create\": {\"_index\": \"ha\", \"status\": 400, \"error\": {\"type\": \"document_parsing_exception\"}}}";
+        Iterator<String> items = List.of(created + "," + refused, refused + "," + refused).iterator();
+        HttpRequestHandler handler = (request, response, context) -> response.setEntity(new StringEntity(
+                "{\"errors\": true, \"took\": 1, \"items\": [" + items.next() + "]}", ContentType.APPLICATION_JSON));
+        try (FakeNode node = new FakeNode(handler);
+             OpensearchLogDelivery delivery = createDelivery(node.url(), DeliveryOptions.defaults())) {
+
+            // When
+            var partly = delivery.sendBulk(List.of(CYCLIC, FIRST, SECOND)).get(10, TimeUnit.SECONDS);
+            var altogether = delivery.sendBulk(List.of(CYCLIC, FIRST, SECOND)).get(10, TimeUnit.SECONDS);
+
+            // Then
+            assertThat(((TransmissionResult.PartialFailure<Map<String, Object>>) partly).rejected()).containsExactly(CYCLIC, SECOND);
+            assertThat(altogether).isInstanceOf(TransmissionResult.Failure.class);
+        }
+    }
+
+    @Test
+    @DisplayName("Ends the request of the others once their transmission is given up on")
+    void testRequestWithoutUnwritableDocumentsEnds() throws Exception {
+        // Given: a node never answering
+        try (ServerSocket node = new ServerSocket(0);
+             OpensearchLogDelivery delivery = createDelivery("http://localhost:" + node.getLocalPort(), DeliveryOptions.defaults())) {
+            node.setSoTimeout(10_000);
+            CompletableFuture<TransmissionResult<Map<String, Object>>> result = delivery.sendBulk(List.of(CYCLIC, FIRST));
+            try (Socket connection = node.accept()) {
+
+                // When
+                result.cancel(true);
+
+                // Then
+                awaitClose(connection);
+            }
         }
     }
 
