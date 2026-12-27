@@ -12,13 +12,13 @@ asynchronously and therefore will not block the execution of applications using 
 
 | Appender version | Log4j version | OpenSearch version | Java version | Documentation   |
 |------------------|---------------|--------------------|--------------|-----------------|
-| 1.0.0            | 2.24.1        | 2.x                | 17+          | [Version 1][v1] |
-| 1.0.1            | 2.24.3        | 2.x                | 17+          | [Version 1][v1] |
-| 1.1.0            | 2.24.3        | 3.x                | 21+          | [Version 1][v1] |
-| 1.1.1            | 2.25.1        | 3.x                | 21+          | [Version 1][v1] |
-| 1.1.2            | 2.25.3        | 3.x                | 21+          | [Version 1][v1] |
-| 1.1.3            | 2.25.4        | 3.x                | 21+          | [Version 1][v1] |
-| 2.0.0            | 2.26.1        | 3.x                | 21+          | See below       |
+| 1.0.0            | 2.24.1        | 1.x - 2.x          | 17+          | [Version 1][v1] |
+| 1.0.1            | 2.24.3        | 1.x - 2.x          | 17+          | [Version 1][v1] |
+| 1.1.0            | 2.24.3        | 1.x - 3.x          | 21+          | [Version 1][v1] |
+| 1.1.1            | 2.25.1        | 1.x - 3.x          | 21+          | [Version 1][v1] |
+| 1.1.2            | 2.25.3        | 1.x - 3.x          | 21+          | [Version 1][v1] |
+| 1.1.3            | 2.25.4        | 1.x - 3.x          | 21+          | [Version 1][v1] |
+| 2.0.0            | 2.26.1        | 1.x - 3.x          | 21+          | See below       |
 
 See [the compatibility details from OpenSearch](https://github.com/opensearch-project/opensearch-java/blob/main/COMPATIBILITY.md)
 for more details.
@@ -85,7 +85,7 @@ In the Log4j configuration file, add a new appender `OpensearchAppender` using p
 | UrlTrusted                 | `false`                     | The flag to trust any certificate OpenSearch presents over HTTPS, a self-signed one for instance, without verifying its host name.        |
 | User                       | -                           | The username to use as credentials to access OpenSearch.                                                                                  |
 | Password                   | -                           | The password to use as credentials to access OpenSearch.                                                                                  |
-| ApiKey                     | -                           | The API key (already encoded) to use as credentials to access OpenSearch.                                                                 |
+| ApiKey                     | -                           | The API key (already encoded) to use as credentials to access OpenSearch, which has them since version 3.7.                               |
 | FlushThreshold             | `100`                       | The threshold number of messages triggering the transmission of documents to the server.                                                  |
 | FlushInterval              | `5000`                      | The time (ms) between two automatic flushes, which are triggering the transmission of logs, even if not reaching the defined threshold.   |
 | FlushLevel                 | -                           | The minimum level (e.g. `WARN`) of an event flushing the documents right after it, rather than waiting for the threshold or the interval. |
