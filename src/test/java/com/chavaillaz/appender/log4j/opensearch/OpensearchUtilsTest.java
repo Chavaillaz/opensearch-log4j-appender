@@ -2,6 +2,7 @@ package com.chavaillaz.appender.log4j.opensearch;
 
 import static com.chavaillaz.appender.log4j.opensearch.OpensearchUtils.answerTimeout;
 import static com.chavaillaz.appender.log4j.opensearch.OpensearchUtils.createClient;
+import static com.chavaillaz.appender.log4j.opensearch.OpensearchUtils.userCredentials;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
@@ -9,12 +10,17 @@ import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.stream.Stream;
 
+import org.apache.hc.client5.http.auth.AuthScope;
+import org.apache.hc.client5.http.auth.Credentials;
+import org.apache.hc.client5.http.auth.CredentialsProvider;
+import org.apache.hc.core5.http.HttpHost;
 import org.apache.hc.core5.util.Timeout;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.opensearch.client.opensearch.OpenSearchAsyncClient;
@@ -55,6 +61,25 @@ class OpensearchUtilsTest {
         // Then
         assertThat(client).isNotNull();
         client._transport().close();
+    }
+
+    @ParameterizedTest(name = "{0} redirecting to {1}")
+    @CsvSource({
+            "http://localhost:9200, http://localhost:9200, true",
+            "http://localhost:9200, https://localhost:9243, true",
+            "https://localhost:9200, http://localhost:9200, false",
+            "https://localhost:9200, https://login.example.com:9200, false"
+    })
+    @DisplayName("Gives the user and the password to the host of the address alone, over TLS once it names it")
+    void testUserCredentials(String url, String redirection, boolean given) throws Exception {
+        // Given
+        CredentialsProvider provider = userCredentials(url, "admin", "secret");
+
+        // When
+        Credentials credentials = provider.getCredentials(new AuthScope(HttpHost.create(redirection)), null);
+
+        // Then
+        assertThat(credentials != null).isEqualTo(given);
     }
 
     @ParameterizedTest(name = "{0}")

@@ -24,6 +24,7 @@ import org.apache.hc.client5.http.ssl.TrustAllStrategy;
 import org.apache.hc.core5.concurrent.DefaultThreadFactory;
 import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.HttpHost;
+import org.apache.hc.core5.http.URIScheme;
 import org.apache.hc.core5.http.message.BasicHeader;
 import org.apache.hc.core5.http.nio.ssl.TlsStrategy;
 import org.apache.hc.core5.ssl.SSLContexts;
@@ -87,7 +88,7 @@ public final class OpensearchUtils {
         if (apiKey != null && !apiKey.isBlank()) {
             return createClient(url, trusted, connections, timeout, threads, null, apiKeyAuthorization(apiKey));
         } else if (user != null) {
-            return createClient(url, trusted, connections, timeout, threads, userCredentials(user, configuration.getPassword()));
+            return createClient(url, trusted, connections, timeout, threads, userCredentials(url, user, configuration.getPassword()));
         } else {
             return createClient(url, trusted, connections, timeout, threads, null);
         }
@@ -114,7 +115,7 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(String url, boolean trusted, String username, @Nullable String password) {
-        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, thread -> {}, userCredentials(username, password));
+        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, thread -> {}, userCredentials(url, username, password));
     }
 
     /**
@@ -272,16 +273,21 @@ public final class OpensearchUtils {
     }
 
     /**
-     * Creates the credentials of the given user, sent in answer to the challenge of OpenSearch.
+     * Creates the credentials of the given user, for the host of the given address alone: the client would also give
+     * them to another one a request is redirected to. They remain valid for any port of that host, as a proxy may
+     * redirect the requests to TLS, but not without TLS when the address names it.
      *
+     * @param url      The URL of the OpenSearch instance to reach
      * @param username The username to authenticate
      * @param password The password corresponding to the given username, or {@code null} for none
-     * @return The provider of the credentials, for any host
+     * @return The provider of the credentials
      */
-    private static CredentialsProvider userCredentials(String username, @Nullable String password) {
+    static CredentialsProvider userCredentials(String url, String username, @Nullable String password) {
+        HttpHost host = toHost(url);
+        String scheme = URIScheme.HTTPS.same(host.getSchemeName()) ? host.getSchemeName() : null;
         BasicCredentialsProvider credentialsProvider = new BasicCredentialsProvider();
         credentialsProvider.setCredentials(
-                new AuthScope(null, -1),
+                new AuthScope(scheme, host.getHostName(), -1, null, null),
                 new UsernamePasswordCredentials(username, password != null ? password.toCharArray() : new char[0])
         );
         return credentialsProvider;
