@@ -29,6 +29,7 @@ import org.apache.hc.core5.http.message.BasicHeader;
 import org.apache.hc.core5.http.nio.ssl.TlsStrategy;
 import org.apache.hc.core5.ssl.SSLContexts;
 import org.apache.hc.core5.util.Timeout;
+import org.apache.logging.log4j.core.net.ssl.SslConfiguration;
 import org.jspecify.annotations.Nullable;
 import org.opensearch.client.json.jackson3.JacksonJsonpMapper;
 import org.opensearch.client.opensearch.OpenSearchAsyncClient;
@@ -79,18 +80,18 @@ public final class OpensearchUtils {
      */
     static OpenSearchAsyncClient createClient(OpensearchConfiguration configuration, Consumer<Thread> threads) {
         String url = configuration.getUrl();
-        boolean trusted = configuration.isUrlTrusted();
+        TlsStrategy tlsStrategy = createTlsStrategy(configuration.isUrlTrusted(), configuration.getSsl());
         DeliveryOptions options = configuration.getDeliveryOptions();
         int connections = Math.max(options.maxConcurrentTransmissions(), DEFAULT_MAX_CONN_PER_ROUTE);
         Timeout timeout = answerTimeout(options);
         String apiKey = configuration.getApiKey();
         String user = configuration.getUser();
         if (apiKey != null && !apiKey.isBlank()) {
-            return createClient(url, trusted, connections, timeout, threads, null, apiKeyAuthorization(apiKey));
+            return createClient(url, tlsStrategy, connections, timeout, threads, null, apiKeyAuthorization(apiKey));
         } else if (user != null) {
-            return createClient(url, trusted, connections, timeout, threads, userCredentials(url, user, configuration.getPassword()));
+            return createClient(url, tlsStrategy, connections, timeout, threads, userCredentials(url, user, configuration.getPassword()));
         } else {
-            return createClient(url, trusted, connections, timeout, threads, null);
+            return createClient(url, tlsStrategy, connections, timeout, threads, null);
         }
     }
 
@@ -102,7 +103,8 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(String url, boolean trusted) {
-        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, thread -> {}, null);
+        return createClient(url, createTlsStrategy(trusted, null), DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED,
+                thread -> {}, null);
     }
 
     /**
@@ -115,7 +117,8 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(String url, boolean trusted, String username, @Nullable String password) {
-        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, thread -> {}, userCredentials(url, username, password));
+        return createClient(url, createTlsStrategy(trusted, null), DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED,
+                thread -> {}, userCredentials(url, username, password));
     }
 
     /**
@@ -127,7 +130,8 @@ public final class OpensearchUtils {
      * @return The OpenSearch client with the given configuration
      */
     public static OpenSearchAsyncClient createClient(String url, boolean trusted, String apiKey) {
-        return createClient(url, trusted, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED, thread -> {}, null, apiKeyAuthorization(apiKey));
+        return createClient(url, createTlsStrategy(trusted, null), DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED,
+                thread -> {}, null, apiKeyAuthorization(apiKey));
     }
 
     /**
@@ -135,7 +139,7 @@ public final class OpensearchUtils {
      * cancelled.
      *
      * @param url         The URL of the OpenSearch instance to reach
-     * @param trusted     Whether to trust any certificate OpenSearch presents, without verifying its host name either
+     * @param tlsStrategy The strategy opening its connections over TLS
      * @param connections The number of connections, each serving a request at a time
      * @param timeout     The time a request waits for its answer before failing, if any
      * @param threads     The recipient of its threads, each as it is created
@@ -143,10 +147,9 @@ public final class OpensearchUtils {
      * @param headers     The headers of every request
      * @return The OpenSearch client with the given configuration
      */
-    private static OpenSearchAsyncClient createClient(String url, boolean trusted, int connections, Timeout timeout,
+    private static OpenSearchAsyncClient createClient(String url, TlsStrategy tlsStrategy, int connections, Timeout timeout,
                                                       Consumer<Thread> threads,
                                                       @Nullable CredentialsProvider credentials, Header... headers) {
-        AsyncClientConnectionManager connectionManager = createConnectionManager(trusted, connections, timeout);
         return new OpenSearchAsyncClient(ApacheHttpClient5TransportBuilder
                 .builder(toHost(url))
                 .setMapper(getJsonMapper())
@@ -161,7 +164,7 @@ public final class OpensearchUtils {
                                 return thread;
                             })
                             .setDefaultCredentialsProvider(credentials)
-                            .setConnectionManager(connectionManager);
+                            .setConnectionManager(createConnectionManager(tlsStrategy, connections, timeout));
                 })
                 .setDefaultHeaders(headers)
                 .build());
@@ -185,29 +188,68 @@ public final class OpensearchUtils {
      * @throws GeneralSecurityException If there is an issue creating the SSL context
      */
     public static AsyncClientConnectionManager getClientConnectionManager(boolean trustAll) throws GeneralSecurityException {
-        return getClientConnectionManager(trustAll, DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED);
+        return createConnectionManager(getTlsStrategy(trustAll, null), DEFAULT_MAX_CONN_PER_ROUTE, Timeout.DISABLED);
     }
 
     /**
-     * Creates a new client connection manager, with a connect timeout and the certificates of the JVM, which the
-     * OpenSearch client only gives the one it builds itself.
+     * Gets the strategy opening the connections over TLS.
      *
-     * @param trustAll    Whether to trust any certificate, without verifying the host name either
-     * @param connections The number of connections, each serving a request at a time
-     * @param timeout     The time a request waits for its answer before failing, if any
-     * @return The connection manager
+     * @param trustAll Whether to trust any certificate, without verifying the host name either
+     * @param ssl      The SSL configuration to use otherwise, or {@code null} for the one of the JVM
+     * @return The TLS strategy
      * @throws GeneralSecurityException If there is an issue creating the SSL context
      */
-    private static AsyncClientConnectionManager getClientConnectionManager(boolean trustAll, int connections, Timeout timeout)
+    private static TlsStrategy getTlsStrategy(boolean trustAll, @Nullable SslConfiguration ssl)
             throws GeneralSecurityException {
-        TlsStrategy tlsStrategy = trustAll
+        return trustAll
                 // HttpClient alone verifies the host name, and accepts any, where the JDK would refuse another one
                 ? new DefaultClientTlsStrategy(SSLContexts.custom()
                         .loadTrustMaterial(null, TrustAllStrategy.INSTANCE)
                         .build(), HostnameVerificationPolicy.CLIENT, NoopHostnameVerifier.INSTANCE)
                 // Given a verifier, HttpClient verifies the host name itself, rather than leave it to the JDK alone, which
                 // its versions 5.6 to 5.6.3 do not ask to (CVE-2026-71290)
-                : new DefaultClientTlsStrategy(SSLContext.getDefault(), HttpsSupport.getDefaultHostnameVerifier());
+                : new DefaultClientTlsStrategy(getSslContext(ssl), HttpsSupport.getDefaultHostnameVerifier());
+    }
+
+    /**
+     * Gets the SSL context verifying the certificates of OpenSearch, with the authorities to trust.
+     *
+     * @param ssl The SSL configuration to take it from, or {@code null} for the one of the JVM
+     * @return The SSL context
+     * @throws GeneralSecurityException If the JDK cannot create its own one
+     */
+    private static SSLContext getSslContext(@Nullable SslConfiguration ssl) throws GeneralSecurityException {
+        SSLContext context = ssl != null ? ssl.getSslContext() : null;
+        // Log4j2 holds none when it could not even create the one of the JVM, which then fails here, saying why
+        return context != null ? context : SSLContext.getDefault();
+    }
+
+    /**
+     * Creates the strategy opening the connections of a client over TLS.
+     *
+     * @param trustAll Whether to trust any certificate, without verifying the host name either
+     * @param ssl      The SSL configuration to use otherwise, or {@code null} for the one of the JVM
+     * @return The TLS strategy
+     * @throws IllegalStateException If the JDK cannot create the SSL context
+     */
+    private static TlsStrategy createTlsStrategy(boolean trustAll, @Nullable SslConfiguration ssl) {
+        try {
+            return getTlsStrategy(trustAll, ssl);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("No SSL context could be created", e);
+        }
+    }
+
+    /**
+     * Creates the connection manager of a client, with a connect timeout, which the OpenSearch client only gives the
+     * one it builds itself.
+     *
+     * @param tlsStrategy The strategy opening its connections over TLS
+     * @param connections The number of connections, each serving a request at a time
+     * @param timeout     The time a request waits for its answer before failing, if any
+     * @return The connection manager
+     */
+    private static AsyncClientConnectionManager createConnectionManager(TlsStrategy tlsStrategy, int connections, Timeout timeout) {
         PoolingAsyncClientConnectionManagerBuilder builder = PoolingAsyncClientConnectionManagerBuilder.create()
                 .setTlsStrategy(tlsStrategy)
                 .setDefaultConnectionConfig(ConnectionConfig.custom()
@@ -224,23 +266,6 @@ public final class OpensearchUtils {
             // HttpClient before 5.5, which an application may bring, never shares a connection
         }
         return builder.build();
-    }
-
-    /**
-     * Creates the connection manager of a client.
-     *
-     * @param trustAll    Whether to trust any certificate, without verifying the host name either
-     * @param connections The number of connections, each serving a request at a time
-     * @param timeout     The time a request waits for its answer before failing, if any
-     * @return The connection manager
-     * @throws IllegalStateException If the JDK cannot create the SSL context
-     */
-    private static AsyncClientConnectionManager createConnectionManager(boolean trustAll, int connections, Timeout timeout) {
-        try {
-            return getClientConnectionManager(trustAll, connections, timeout);
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("No SSL context could be created", e);
-        }
     }
 
     /**
