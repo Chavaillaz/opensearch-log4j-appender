@@ -26,8 +26,6 @@ updates:
       # major changes what the appender asks of an application as well
       - dependency-name: "com.chavaillaz:common-log4j-appender"
         update-types: [ "version-update:semver-major" ]
-      - dependency-name: "org.reactivestreams:reactive-streams"
-        update-types: [ "version-update:semver-major" ]
       - dependency-name: "tools.jackson:jackson-bom"
         update-types: [ "version-update:semver-major" ]
 
