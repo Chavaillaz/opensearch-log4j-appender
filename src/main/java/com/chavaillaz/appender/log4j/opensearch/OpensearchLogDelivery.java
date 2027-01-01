@@ -20,6 +20,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 import org.apache.hc.core5.http.HttpStatus;
+import org.apache.hc.core5.io.Closer;
+import org.apache.logging.log4j.status.StatusLogger;
 import org.jspecify.annotations.Nullable;
 import org.opensearch.client.opensearch.OpenSearchAsyncClient;
 import org.opensearch.client.opensearch._types.ErrorResponse;
@@ -45,12 +47,16 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
      */
     private static final int ACTION_OVERHEAD = 26;
 
-    private final OpenSearchAsyncClient client;
+    /**
+     * The client to send the requests with, only read through {@link #runningClient()}.
+     */
+    private OpenSearchAsyncClient client;
 
     /**
-     * The threads of the client this delivery creates, interrupted on close, unlike those of a client given to it.
+     * The threads of the client this delivery creates, interrupted on close, that client being replaced once one of
+     * them ended. Empty for a client given to it, which is left as it is.
      */
-    private final Queue<Thread> clientThreads = new ConcurrentLinkedQueue<>();
+    private Queue<Thread> clientThreads = new ConcurrentLinkedQueue<>();
 
     /**
      * The length of the name of the index the documents are sent to, taken once, a date suffix keeping it
@@ -108,7 +114,7 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
             }
 
             // Completed by a thread of the client once answered, the library handling the result on its own
-            CompletableFuture<BulkResponse> request = cancellable(() -> client.bulk(builder.build()));
+            CompletableFuture<BulkResponse> request = cancellable(() -> runningClient().bulk(builder.build()));
             if (request.isCompletedExceptionally() && !documents.stream().allMatch(this::isWritable)) {
                 // A client given to this delivery, such as the one for AWS, may report it there rather than throw it.
                 // Any other failure, such as a refusal because of the size, is left to RequestSplitting
@@ -123,6 +129,27 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
             // Throwable: writing a document may overflow the stack, or fail with any error of the objects it holds
             return sendWritable(documents, e);
         }
+    }
+
+    /**
+     * Gets the client to send a request with, replacing the one this delivery created once a thread of it ended, with
+     * an {@link OutOfMemoryError} the application survived for instance: HttpClient does not start it again, and leaves
+     * the requests without an answer from then on.
+     *
+     * @return The client
+     */
+    private synchronized OpenSearchAsyncClient runningClient() {
+        if (clientThreads.stream().anyMatch(thread -> thread.getState() == Thread.State.TERMINATED)) {
+            Queue<Thread> threads = new ConcurrentLinkedQueue<>();
+            OpenSearchAsyncClient ended = client;
+            client = createClient(getConfiguration(), threads::add);
+            clientThreads = threads;
+            StatusLogger.getLogger()
+                    .warn("Replaced the OpenSearch client, a thread of which ended, for lack of memory for instance");
+            // Apart, as it waits up to five seconds for the answers its other threads may still receive
+            Thread.startVirtualThread(() -> Closer.closeQuietly(ended._transport()));
+        }
+        return client;
     }
 
     /**
@@ -168,7 +195,7 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
     private boolean isWritable(Map<String, Object> document) {
         try {
             indexOf(document);
-            BinaryData.of(document, client._transport().jsonpMapper());
+            BinaryData.of(document, runningClient()._transport().jsonpMapper());
             return true;
         } catch (Throwable e) {
             return false;
@@ -283,9 +310,13 @@ public class OpensearchLogDelivery extends AbstractBatchLogDelivery<OpensearchCo
         try {
             super.close(timeout);
         } finally {
-            // Ends the connections at once, for which HttpClient waits up to five seconds otherwise
-            clientThreads.forEach(Thread::interrupt);
-            client._transport().close();
+            synchronized (this) {
+                // Ends the connections at once, for which HttpClient waits up to five seconds otherwise
+                clientThreads.forEach(Thread::interrupt);
+                // Forgotten, for a request still sent after this not to create another client
+                clientThreads.clear();
+            }
+            runningClient()._transport().close();
         }
     }
 
