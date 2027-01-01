@@ -111,6 +111,28 @@ class OpensearchUtilsTest {
                 .withNoCause();
     }
 
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {
+            "http://localhost:9200/search?pretty",
+            "http://localhost/#search",
+            "localhost/my search",
+            "https:/localhost:9200",
+            "http:///search",
+            "http://localhost:9200//search"
+    })
+    @DisplayName("Refuses an address with anything but a host and a path")
+    void testInvalidAddress(String url) {
+        // Given
+        OpensearchConfiguration configuration = OpensearchConfiguration.builder()
+                .url(url)
+                .build();
+
+        // When / Then
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> createClient(configuration))
+                .withMessage("Invalid URL of OpenSearch: " + url);
+    }
+
     @ParameterizedTest(name = "{0} for {1}")
     @MethodSource("answerTimeouts")
     @DisplayName("Waits for an answer a little less than the library does")

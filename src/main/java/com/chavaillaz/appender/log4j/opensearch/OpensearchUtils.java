@@ -153,8 +153,10 @@ public final class OpensearchUtils {
     private static OpenSearchAsyncClient createClient(String url, TlsStrategy tlsStrategy, int connections, Timeout timeout,
                                                       Consumer<Thread> threads,
                                                       @Nullable CredentialsProvider credentials, Header... headers) {
+        String path = toPath(url);
         return new OpenSearchAsyncClient(ApacheHttpClient5TransportBuilder
                 .builder(toHost(url))
+                .setPathPrefix(path.isEmpty() ? "/" : path)
                 .setMapper(getJsonMapper())
                 .setHttpClientConfigCallback(httpClient -> {
                     RequestCancellation.addTo(httpClient);
@@ -291,7 +293,8 @@ public final class OpensearchUtils {
     /**
      * Parses the address of OpenSearch.
      *
-     * @param url The address, in the format {@code scheme://host:port}, the scheme defaulting to {@code http}
+     * @param url The address, in the format {@code scheme://host:port}, the scheme defaulting to {@code http},
+     *            followed by the path a proxy serves OpenSearch under, if any
      * @return The host to send the requests to
      * @throws IllegalArgumentException If the address is not in that format
      */
@@ -300,11 +303,27 @@ public final class OpensearchUtils {
             // Without the address, whose credentials would be printed
             throw new IllegalArgumentException("Invalid URL of OpenSearch: the credentials go to User and Password, or ApiKey");
         }
+        String path = toPath(url);
         try {
-            return HttpHost.create(url);
+            // No colon before the path, for the scheme of http:/localhost not to be taken for the host, and no double
+            // slash in it, for what follows not to be taken for another host by HttpClient
+            if (!url.matches("([^/]*://)?[^/]*([^/:]/[^?#\\s]*)?") || path.contains("//")) {
+                throw new URISyntaxException(url, "Expected a host, and only a path after it");
+            }
+            return HttpHost.create(url.substring(0, url.length() - path.length()));
         } catch (URISyntaxException e) {
             throw new IllegalArgumentException("Invalid URL of OpenSearch: " + url, e);
         }
+    }
+
+    /**
+     * Gets the path of the address of OpenSearch, what follows the scheme, if any, and the host.
+     *
+     * @param url The address
+     * @return The path, empty for none
+     */
+    private static String toPath(String url) {
+        return url.replaceFirst("^([^/]*://)?[^/]*", "");
     }
 
     /**
