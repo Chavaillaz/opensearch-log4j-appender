@@ -141,6 +141,27 @@ HttpClient 5.6 to 5.6.3, which the dependencies of an application may bring, ver
 (CVE-2026-71290): a node whose certificate does not name the host of `Url` is now refused there as well, and needs
 one that does, or `UrlTrusted`, which needs HttpClient 5.4 or later.
 
+The JVM knows neither the authority of a company nor one created just for a cluster. Put its certificate in a file
+of its own, which the `Ssl` element of Log4j2 then names:
+
+```shell
+keytool -importcert -noprompt -alias opensearch -file root-ca.pem \
+        -keystore opensearch.p12 -storetype PKCS12 -storepass changeit
+```
+
+```xml
+<OpensearchAppender name="OpenSearch" Url="https://localhost:9200">
+    <Ssl>
+        <TrustStore location="/etc/myApplication/opensearch.p12" password="changeit" type="PKCS12"/>
+    </Ssl>
+</OpensearchAppender>
+```
+
+The appender then trusts the certificates of that file alone, and the rest of the application those of the JVM as
+before. A `KeyStore` in the same element holds the certificate the appender presents, where OpenSearch asks for
+one. The host is verified whatever the `verifyHostName` of the element says, unless `UrlTrusted` is set, which wins
+over the element.
+
 The user and the password go to the host of `Url` alone, and over TLS alone when it names `https`. Version 2.0 also
 gave them to any other host a request was redirected to: `Url` has to name the one asking for them.
 
