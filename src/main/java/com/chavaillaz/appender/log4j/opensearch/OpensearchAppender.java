@@ -89,7 +89,7 @@ public class OpensearchAppender extends AbstractLogDeliveryAppender<OpensearchCo
 
         @PluginBuilderAttribute("Url")
         @Required(message = "No URL of OpenSearch provided")
-        private String url;
+        private @Nullable String url;
 
         @PluginBuilderAttribute("UrlTrusted")
         private boolean urlTrusted = false;
@@ -139,9 +139,9 @@ public class OpensearchAppender extends AbstractLogDeliveryAppender<OpensearchCo
          * The address of OpenSearch, in the format {@code scheme://host:port}, which the appender requires. It is
          * refused with credentials, which go to the user and the password, or to the API key.
          *
-         * @return The address
+         * @return The address, or {@code null} while it is not set
          */
-        public String getUrl() {
+        public @Nullable String getUrl() {
             return url;
         }
 
