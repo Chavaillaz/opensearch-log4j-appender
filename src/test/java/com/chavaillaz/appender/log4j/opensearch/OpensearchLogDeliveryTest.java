@@ -532,7 +532,7 @@ class OpensearchLogDeliveryTest {
         // Given: a node not accepting both documents at once
         List<String> accepted = new CopyOnWriteArrayList<>();
         HttpRequestHandler handler = (request, response, context) -> {
-            String body = EntityUtils.toString(request.getEntity());
+            String body = EntityUtils.toString(request.getEntity(), 1 << 20);
             if (body.contains("first") && body.contains("second")) {
                 response.setCode(HttpStatus.SC_REQUEST_TOO_LONG);
                 response.setEntity(new StringEntity(answer, ContentType.create(contentType)));
@@ -607,7 +607,7 @@ class OpensearchLogDeliveryTest {
         // Given
         List<String> received = new CopyOnWriteArrayList<>();
         HttpRequestHandler handler = (request, response, context) -> {
-            received.add(EntityUtils.toString(request.getEntity()));
+            received.add(EntityUtils.toString(request.getEntity(), 1 << 20));
             response.setEntity(FakeNode.SUCCESS);
         };
         try (FakeNode node = new FakeNode(handler);
