@@ -208,15 +208,22 @@ public final class OpensearchUtils {
                 // Given a verifier, HttpClient verifies the host name itself, rather than leave it to the JDK alone, which
                 // its versions 5.6 to 5.6.3 do not ask to (CVE-2026-71290)
                 : new DefaultClientTlsStrategy(SSLContext.getDefault(), HttpsSupport.getDefaultHostnameVerifier());
-        return PoolingAsyncClientConnectionManagerBuilder.create()
+        PoolingAsyncClientConnectionManagerBuilder builder = PoolingAsyncClientConnectionManagerBuilder.create()
                 .setTlsStrategy(tlsStrategy)
                 .setDefaultConnectionConfig(ConnectionConfig.custom()
                         .setConnectTimeout(CONNECT_TIMEOUT)
                         .setSocketTimeout(timeout)
                         .build())
                 .setMaxConnPerRoute(connections)
-                .setMaxConnTotal(connections)
-                .build();
+                .setMaxConnTotal(connections);
+        try {
+            // Giving up on a request closes its connection, which must serve no other one: since HttpClient 5.7, those
+            // over HTTP/2 share theirs by default
+            builder.setMessageMultiplexing(false);
+        } catch (NoSuchMethodError e) {
+            // HttpClient before 5.5, which an application may bring, never shares a connection
+        }
+        return builder.build();
     }
 
     /**
