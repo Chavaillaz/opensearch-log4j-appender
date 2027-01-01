@@ -32,6 +32,7 @@ import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
 import javax.net.ssl.SSLContext;
@@ -498,6 +499,32 @@ class OpensearchLogDeliveryTest {
 
             // Then
             assertThat(CompletableFuture.allOf(results)).succeedsWithin(Duration.ofSeconds(10));
+        }
+    }
+
+    @ParameterizedTest(name = "{1} for \"{0}\"")
+    @CsvSource({
+            "'', /_bulk",
+            "/, /_bulk",
+            "/search, /search/_bulk",
+            "/search/, /search/_bulk"
+    })
+    @DisplayName("Sends the requests under the path of the address, if any")
+    void testPathOfTheAddress(String path, String expected) throws Exception {
+        // Given
+        AtomicReference<String> received = new AtomicReference<>();
+        HttpRequestHandler handler = (request, response, context) -> {
+            received.set(request.getPath());
+            response.setEntity(FakeNode.SUCCESS);
+        };
+        try (FakeNode node = new FakeNode(handler);
+             OpensearchLogDelivery delivery = createDelivery(node.url() + path, DeliveryOptions.defaults())) {
+
+            // When
+            assertThat(delivery.sendBulk(List.of(FIRST))).succeedsWithin(Duration.ofSeconds(10));
+
+            // Then
+            assertThat(received).hasValue(expected);
         }
     }
 

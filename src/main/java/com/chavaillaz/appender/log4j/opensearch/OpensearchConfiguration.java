@@ -104,7 +104,8 @@ public final class OpensearchConfiguration implements LogConfiguration {
     }
 
     /**
-     * Gets the address of OpenSearch, in the format {@code scheme://host:port}.
+     * Gets the address of OpenSearch, in the format {@code scheme://host:port}, followed by the path a proxy
+     * serves it under, if any.
      *
      * @return The address, or {@code null} for none, as only a delivery given its client can do without
      */
@@ -364,7 +365,8 @@ public final class OpensearchConfiguration implements LogConfiguration {
         /**
          * Sets the address of OpenSearch, {@code null} for none.
          *
-         * @param url The address, in the format {@code scheme://host:port}
+         * @param url The address, in the format {@code scheme://host:port}, followed by the path a proxy serves it
+         *            under, if any
          * @return This builder
          */
         public OpensearchConfigurationBuilder url(@Nullable String url) {
