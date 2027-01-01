@@ -412,26 +412,30 @@ class OpensearchConfigurationTest {
     }
 
     @Test
-    @DisplayName("Gives back the attributes set on its builder")
-    void testBuilderKeepsTheAttributesSet() {
-        // When
+    @DisplayName("Takes every attribute set on the builder of the appender")
+    void testAttributesReachTheConfiguration() {
+        // Given
         OpensearchAppender.Builder builder = OpensearchAppender.builder()
+                .setName("appender")
+                .setApplication("application")
+                .setHost("host")
+                .setEnvironment("environment")
                 .setIndex("logs")
                 .setIndexSuffix("-yyyy.MM.dd")
                 .setUrl("https://localhost:9200")
                 .setUrlTrusted(true)
+                .setSsl(SslConfiguration.createSSLConfiguration("TLSv1.3", null, null))
                 .setUser("admin")
                 .setPassword("my-password")
                 .setApiKey("my-api-key");
 
+        // When
+        OpensearchConfiguration configuration = builder.build().getLogConfiguration();
+
         // Then
-        assertThat(builder.getIndex()).isEqualTo("logs");
-        assertThat(builder.getIndexSuffix()).isEqualTo("-yyyy.MM.dd");
-        assertThat(builder.getUrl()).isEqualTo("https://localhost:9200");
-        assertThat(builder.isUrlTrusted()).isTrue();
-        assertThat(builder.getUser()).isEqualTo("admin");
-        assertThat(builder.getPassword()).isEqualTo("my-password");
-        assertThat(builder.getApiKey()).isEqualTo("my-api-key");
+        assertThat(configuration).isEqualTo(configurationWithEverySetting().toBuilder()
+                .indexSuffix(DateTimeFormatter.ofPattern("-yyyy.MM.dd"))
+                .build());
     }
 
     private static Arguments otherSetting(
