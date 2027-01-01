@@ -82,6 +82,19 @@ class OpensearchUtilsTest {
         assertThat(credentials != null).isEqualTo(given);
     }
 
+    @Test
+    @DisplayName("Refuses a configuration without an address, saying so")
+    void testMissingAddress() {
+        // Given: a configuration built in code, where nothing requires the address as Log4j2 does for a file
+        OpensearchConfiguration configuration = OpensearchConfiguration.builder().build();
+
+        // When / Then
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> createClient(configuration))
+                .withMessage("No URL of OpenSearch provided")
+                .withNoCause();
+    }
+
     @ParameterizedTest(name = "{0}")
     @ValueSource(strings = {"https://shop:s3cret@localhost:9200", "https://s3cret@localhost:9200", "shop:s3cret@localhost"})
     @DisplayName("Refuses an address with credentials without printing them")

@@ -80,6 +80,9 @@ public final class OpensearchUtils {
      */
     static OpenSearchAsyncClient createClient(OpensearchConfiguration configuration, Consumer<Thread> threads) {
         String url = configuration.getUrl();
+        if (url == null) {
+            throw new IllegalArgumentException("No URL of OpenSearch provided");
+        }
         TlsStrategy tlsStrategy = createTlsStrategy(configuration.isUrlTrusted(), configuration.getSsl());
         DeliveryOptions options = configuration.getDeliveryOptions();
         int connections = Math.max(options.maxConcurrentTransmissions(), DEFAULT_MAX_CONN_PER_ROUTE);
