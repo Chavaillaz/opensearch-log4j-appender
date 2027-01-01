@@ -100,14 +100,6 @@
                 </exclusion>
             </exclusions>
         </dependency>
-        <!-- Loaded by the transport of the client to be built, which the POM of the client 3.11.0 leaves out
-             (opensearch-project/opensearch-java#2294): to remove with the release of the client declaring it -->
-        <dependency>
-            <groupId>org.reactivestreams</groupId>
-            <artifactId>reactive-streams</artifactId>
-            <version>1.0.4</version>
-            <scope>runtime</scope>
-        </dependency>
         <dependency>
             <groupId>tools.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
